@@ -47,6 +47,11 @@ func New(cfg *config.Config, p *pool.Pool, auth *capyauth.Manager, client *upstr
 
 // Routes registers handlers on mux.
 func (s *Server) Routes(mux *http.ServeMux) {
+	// Someone who opens the bare hostname should land somewhere useful rather
+	// than on a 404; the panel is the only page this gateway serves.
+	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/panel/", http.StatusFound)
+	})
 	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
