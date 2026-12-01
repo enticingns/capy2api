@@ -185,7 +185,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 	free, _ := p.freeModels(r.Context())
 
 	writeJSON(w, http.StatusOK, map[string]any{
-		"service": "capy2api",
+		"service":  "capy2api",
 		"accounts": views,
 		"pool": map[string]any{
 			"loaded":   p.d.Pool.Count(),
@@ -225,12 +225,12 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 
 // usageRow is one account's billed totals.
 type usageRow struct {
-	UID      string              `json:"uid"`
-	Email    string              `json:"email,omitempty"`
-	HasKey   bool                `json:"has_api_key"`
-	Usage    *publicapi.Usage    `json:"usage,omitempty"`
-	Balance  *publicapi.Balance  `json:"balance,omitempty"`
-	Error    string              `json:"error,omitempty"`
+	UID     string             `json:"uid"`
+	Email   string             `json:"email,omitempty"`
+	HasKey  bool               `json:"has_api_key"`
+	Usage   *publicapi.Usage   `json:"usage,omitempty"`
+	Balance *publicapi.Balance `json:"balance,omitempty"`
+	Error   string             `json:"error,omitempty"`
 }
 
 // usage reports billed totals and remaining credit per account.

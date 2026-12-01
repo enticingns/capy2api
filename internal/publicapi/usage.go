@@ -16,12 +16,12 @@ type Usage struct {
 	From   string `json:"from"`
 	To     string `json:"to"`
 	Totals struct {
-		LLMDollars               *float64 `json:"llmDollars"`
-		ImageDollars             *float64 `json:"imageDollars"`
-		VMDollars                *float64 `json:"vmDollars"`
+		LLMDollars                *float64 `json:"llmDollars"`
+		ImageDollars              *float64 `json:"imageDollars"`
+		VMDollars                 *float64 `json:"vmDollars"`
 		StandaloneTokenFeeDollars *float64 `json:"standaloneTokenFeeDollars"`
-		BilledDollars            *float64 `json:"billedDollars"`
-		TotalDollars             *float64 `json:"totalDollars"`
+		BilledDollars             *float64 `json:"billedDollars"`
+		TotalDollars              *float64 `json:"totalDollars"`
 	} `json:"totals"`
 	Tokens struct {
 		InputTokens      *float64 `json:"inputTokens"`

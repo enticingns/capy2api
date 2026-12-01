@@ -15,13 +15,13 @@ import (
 //	of type time.Duration
 func TestDurationParsesStringForm(t *testing.T) {
 	cases := map[string]time.Duration{
-		`"300s"`:  300 * time.Second,
-		`"30m"`:   30 * time.Minute,
+		`"300s"`:   300 * time.Second,
+		`"30m"`:    30 * time.Minute,
 		`"1500ms"`: 1500 * time.Millisecond,
-		`"10m"`:   10 * time.Minute,
-		`"0s"`:    0,
-		`""`:      0,
-		`null`:    0,
+		`"10m"`:    10 * time.Minute,
+		`"0s"`:     0,
+		`""`:       0,
+		`null`:     0,
 	}
 	for in, want := range cases {
 		var d Duration

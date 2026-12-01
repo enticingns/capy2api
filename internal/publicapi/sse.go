@@ -32,9 +32,9 @@ func ReadSSE(r io.Reader, fn func(Frame) error) error {
 	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
 
 	var (
-		cur   Frame
-		data  []string
-		seen  bool
+		cur  Frame
+		data []string
+		seen bool
 	)
 	flush := func() error {
 		if !seen {

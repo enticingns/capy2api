@@ -43,9 +43,9 @@ func DefaultDir() string {
 
 // sessionCredential mirrors session-credential.json.
 type sessionCredential struct {
-	Version   int    `json:"version"`
-	UserID    string `json:"userId"`
-	SessionID string `json:"sessionId"`
+	Version    int    `json:"version"`
+	UserID     string `json:"userId"`
+	SessionID  string `json:"sessionId"`
 	Ciphertext string `json:"ciphertext"`
 }
 
