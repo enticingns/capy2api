@@ -81,11 +81,28 @@ SKIP_PATH_RULES: dict[str, set[str]] = {
 }
 
 
+def _git(root: str | None, *args: str) -> bytes:
+    """Run git and return raw stdout bytes.
+
+    Never use text=True here: on Windows that decodes with the system locale
+    (cp936 on a Chinese install) while git emits UTF-8, so a non-ASCII path
+    comes back mangled. A mangled repo root made os.walk see zero files and the
+    scan reported "OK" for an empty sweep — the worst possible failure mode for
+    a privacy checker.
+    """
+    cmd = ["git"]
+    if root:
+        cmd += ["-C", root]
+    cmd += list(args)
+    out = subprocess.run(cmd, capture_output=True, check=False)
+    if out.returncode != 0:
+        raise RuntimeError(out.stderr.decode("utf-8", "replace").strip())
+    return out.stdout
+
+
 def repo_root() -> str:
     try:
-        out = subprocess.run(["git", "rev-parse", "--show-toplevel"],
-                             capture_output=True, text=True, check=True)
-        return out.stdout.strip()
+        return _git(None, "rev-parse", "--show-toplevel").decode("utf-8", "replace").strip()
     except Exception:
         return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
@@ -93,16 +110,15 @@ def repo_root() -> str:
 def tracked_files(root: str) -> list[str]:
     """Files git would include: tracked plus staged."""
     files: set[str] = set()
-    for args in (["ls-files", "-z"], ["diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z"]):
+    for args in (("ls-files", "-z"),
+                 ("diff", "--cached", "--name-only", "--diff-filter=ACMR", "-z")):
         try:
-            out = subprocess.run(["git", "-C", root, *args],
-                                 capture_output=True, check=False)
-            if out.returncode == 0:
-                for name in out.stdout.split(b"\0"):
-                    if name:
-                        files.add(name.decode("utf-8", "replace"))
+            raw = _git(root, *args)
         except Exception:
-            pass
+            continue
+        for name in raw.split(b"\0"):
+            if name:
+                files.add(name.decode("utf-8", "replace"))
     return sorted(files)
 
 
@@ -149,10 +165,21 @@ def main() -> int:
     args = ap.parse_args()
 
     root = repo_root()
+    if not os.path.isdir(root):
+        print(f"ERROR: resolved repo root does not exist: {root!r}")
+        return 2
+
     files = walk_files(root) if args.all else tracked_files(root)
     if not files and not args.all:
         # No git index yet: fall back to the working tree.
         files = walk_files(root)
+
+    # A scan that examined nothing must never look like a pass. This is the
+    # exact failure that hid a broken repo-root lookup: os.walk saw zero files
+    # because the path was mangled, and the scan still printed OK.
+    if not files:
+        print(f"ERROR: no files to scan under {root!r} — refusing to report OK.")
+        return 2
 
     failures = 0
     for rel in files:
