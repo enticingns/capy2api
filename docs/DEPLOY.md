@@ -26,7 +26,11 @@
 | 监听 | `*:8791` |
 | 自启 | `systemctl enable capy2api` 已开启 |
 | 崩溃重启 | `Restart=on-failure`，`RestartSec=5s` |
-| 文件系统 | `ProtectSystem=strict`，只有 `data/` 可写，`auths/` 与二进制只读 |
+| 文件系统 | `ProtectSystem=strict`；只有 `data/`、`auths/`、`config.json` 可写，二进制只读 |
+
+> `auths/` **必须**可写：面板要增删账号、启停、补齐 `device_id` 和 `api_key`。
+> 早期版本把它设成只读，结果面板每次保存都报 `read-only file system`
+> ——加号、测试回填、启用禁用全部失效。
 | 其他 | `NoNewPrivileges` / `PrivateTmp` / `PrivateDevices` / `ProtectHome` / `MemoryDenyWriteExecute` / `RestrictNamespaces` / `LockPersonality` |
 
 ## 常用命令
