@@ -12,6 +12,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 	"strconv"
 	"strings"
@@ -359,6 +360,20 @@ func (p *Panel) enrich(ctx context.Context, acc *store.Account) (*store.Account,
 			acc.DeviceID = pickDevice(devs)
 		}
 	}
+	// Mint an org API key when we do not already have one: it switches the chat
+	// path to native SSE and never needs a token refresh. Re-adding an existing
+	// account must not mint a second key, so reuse whatever is on disk.
+	if existing, err := p.d.Store.Get(acc.UID); err == nil && existing.APIKey != "" {
+		acc.APIKey = existing.APIKey
+	}
+	if acc.APIKey == "" && acc.DefaultOrg() != "" {
+		if key, err := p.d.Client.MintAPIKey(ctx, jwt, acc.DefaultOrg(), "capy2api-gateway"); err == nil {
+			acc.APIKey = key
+		} else {
+			// Not fatal: the account still works over the polling path.
+			log.Printf("panel: mint api key for %s failed: %v", acc.UID, err)
+		}
+	}
 	return acc, nil
 }
 
@@ -440,13 +455,34 @@ func (p *Panel) testAccount(w http.ResponseWriter, r *http.Request) {
 		"email":   me.Email,
 		"user_id": me.ID,
 	}
-	// Backfill display fields that older imports never captured. A test that
-	// proves the account works should also leave the row readable.
+	// Backfill display fields that older imports never captured, and repair
+	// transport fields an older account may lack. A test that proves the account
+	// works should also leave it fully configured.
+	changed := false
 	if acc.Email != me.Email || (acc.Name == "" && me.FirstName != "") {
 		acc.Email = me.Email
 		if n := strings.TrimSpace(me.FirstName + " " + me.LastName); n != "" {
 			acc.Name = n
 		}
+		changed = true
+	}
+	if acc.DeviceID == "" && acc.DefaultOrg() != "" {
+		if devs, derr := p.d.Client.ListDevices(ctx, jwt, acc.DefaultOrg()); derr == nil {
+			if id := pickDevice(devs); id != "" {
+				acc.DeviceID = id
+				changed = true
+				res["device_id"] = id
+			}
+		}
+	}
+	if acc.APIKey == "" && acc.DefaultOrg() != "" {
+		if key, kerr := p.d.Client.MintAPIKey(ctx, jwt, acc.DefaultOrg(), "capy2api-gateway"); kerr == nil {
+			acc.APIKey = key
+			changed = true
+			res["api_key_minted"] = true
+		}
+	}
+	if changed {
 		if err := p.d.Store.Save(acc); err == nil {
 			_ = p.d.Pool.Sync(p.d.Store)
 			res["backfilled"] = true

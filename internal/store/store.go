@@ -31,6 +31,10 @@ type Account struct {
 	// (device_...). Thread creation binds to it so the agent runs on the
 	// machine the account is logged into, which is how Capy works.
 	DeviceID string `json:"device_id,omitempty"`
+	// APIKey is an org API key (capy_...) used for the documented public API:
+	// native SSE streaming, files and usage. Unlike ClientJWT it does not
+	// rotate, so the stream path never needs a token refresh.
+	APIKey string `json:"api_key,omitempty"`
 	// Email / Name are display-only labels.
 	Email string `json:"email,omitempty"`
 	Name  string `json:"name,omitempty"`

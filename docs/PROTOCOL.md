@@ -453,11 +453,119 @@ done after 5 polls (message_user states=[final])
 
 - **工具调用透传**：OpenAI 的 `tools` / `tool_calls` 与 Capy 的 agent 工具
   不是一回事，网关目前忽略客户端的 `tools` 参数。
-- **多模态输入**：`files` 的 presign 上传流程未验证。
-- **增量粒度**：轮询是**按事件**推进，不是按 token。一次 `message_user`
-  给整段文本。要逐字流式只能靠中间 `progress` 消息近似。
+- **多模态输入**：`POST /api/v1/files` 会返回 presign `targets`，逐个 `PUT` 上传后
+  把 `fileId` 放进消息的 `files`。流程在文档里很清楚（§9），但没实测过。
+- **增量粒度**：**免费模型没有 token 级流式**，实测确认（§9.3）。一次
+  `assistant` 帧给整段文本。这不是网关的限制，是上游 agent 的行为。
 - **`reasoningMode`**：`low` / `medium` / `high` / `max` 按模型不同，
   可选值全集未逐一验证。
 - **多组织切换**：当前账号只有一个 org。
 - **其他账号的免费集合**：免费模型集合是按账号/地区下发的，
   换账号后需要重新发现，未验证跨账号差异。
+- **`POST /api/v1/threads`**：需要 project，当前 org 没有 project，未能打通（§9.4）。
+
+---
+
+## 9. 公开 API（`/api/v1`）与传输选择
+
+Capy 除桌面端那套私有 `/app` API 外，还有**官方公开、有 OpenAPI 文档**的一套：
+
+```bash
+curl https://docs.capy.ai/openapi.json      # 358KB，openapi 3.1.0，100+ 端点
+```
+
+鉴权是 `bearerAuth`，凭证形如 `capy_...`（48 字符），与 session JWT 完全无关，
+**不轮换**。用户在 Capy 设置页 → API 可以自己建，也可以程序化签发（见 9.1）。
+
+### 9.1 签发 API key
+
+```http
+POST /app/orgs/{org}/api-keys
+Content-Type: application/json
+
+{"name": "capy2api-gateway"}
+```
+
+→ `200 {"key": {...}, "plaintext": "capy_..."}`
+
+**明文只返回这一次**，丢了只能重新签发。网关在加号/登录/测试时自动签发并存进
+账号文件的 `api_key` 字段。
+
+注意这个端点的 `Content-Type` 必须显式给 `application/json`；用 form 编码
+会得到 `415 Unsupported content-type`。
+
+### 9.2 流式读答案
+
+```http
+GET /api/v1/threads/{threadId}/stream?until=run
+Authorization: Bearer <capy_key>
+Accept: text/event-stream
+```
+
+`until=run` 让服务端在当前轮结束时关闭流，调用方不用自己判断轮次边界。
+
+帧类型（来自文档 `StreamEvent`）：
+
+| event | data | 用途 |
+|---|---|---|
+| `status` | 线程状态 | 忽略 |
+| `transcript` | `MessageEncoded`，带 `source`/`text`/`id` | 已提交消息，**权威文本** |
+| `run` | `{phase:start\|end}` | 忽略 |
+| `turn` | `{phase:start\|end, outcome:settled\|aborted\|dropped}` | 忽略 |
+| `assistant` | `{callId, text}` | 实时文本 |
+| `tool_call` / `subagent` / `task` | 各自结构 | 忽略 |
+| `heartbeat` | JSON | 忽略 |
+| `error` | `{code: unauthorized\|forbidden\|stream_unavailable\|internal, message}` | 报错 |
+| `done` | JSON | 结束 |
+
+### 9.3 实测：免费模型**不逐 token 流式**
+
+用 `maybe` 逐帧打时间戳，三个免费模型的行为一致：
+
+```
++0.91s  status
++3.13s  turn
++6.42s  assistant  call=call_2b7  len=149   ← 整段答案，一个帧
++6.43s  turn end
++6.71s  transcript source=assistant len=149
++6.71s  done
+```
+
+`assistant` 帧只有 **1 个**，`text` 就是完整答案。原因是答案由服务端 agent 产出后
+整块回报，模型侧没有增量可透传。
+
+所以：**原生 SSE 不能带来逐字流式**。它能带来的是更精确的轮次结束信号。
+
+同一提示词、各跑 3 次的对比：
+
+| 传输 | 平均 | 区间 | 波动 |
+|---|---|---|---|
+| 公开 API SSE | 6.11s | 5.66–6.74 | 1.08s |
+| 轮询 `/events` | 7.11s | 5.43–8.47 | 3.04s |
+
+平均快约 1 秒，但真正值得换的是**波动从 3 秒收到 1 秒**：轮询的完成检测取决于
+poll 恰好落在轮次结束后多久，SSE 的 `done` 帧是精确的。
+
+### 9.4 `POST /api/v1/threads` 建不了无 project 线程
+
+公开 API 的建线程端点在 schema 里只要求 `requestId` + `message`，但实测：
+
+- 不带 `projectId` → `400`，**空 body**
+- 带 `projectId`（先 `GET /api/v1/projects` 拿）→ 该组织 `items` 为空，没有可用的 project
+
+而 `/app/orgs/{org}/jams` 允许无 project 的线程（报错原文：
+"A thread without a project runs in a new folder on a device"）。
+
+**因此当前分工**：
+
+| 步骤 | 用哪条 |
+|---|---|
+| 建 thread | `/app/orgs/{org}/jams`（无 project，带 device） |
+| 发消息 | `/api/v1/threads/{id}/message` 或 `/app/.../messages` 都行 |
+| 读流 | `/api/v1/threads/{id}/stream`（原生 SSE） |
+| 模型 / 用量 | `/api/v1/models`、`/api/v1/usage`、`/usage/balance` |
+| 免费模型发现 | 仍必须用 `/app`（见 §4） |
+
+`/api/v1/threads/{id}/message` 在 `/app` 建的无 project 线程上实测可用（200），
+所以后续可以逐步把发消息也迁过去。
+

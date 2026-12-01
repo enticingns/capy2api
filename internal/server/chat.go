@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"capy2api/internal/pool"
+	"capy2api/internal/publicapi"
 	"capy2api/internal/upstream"
 )
 
@@ -178,6 +179,24 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key, prompt, mo
 		s.sess.put(key, &chatSession{jamID: jamID, orgID: org, uid: acc.UID})
 	}
 
+	// Prefer the documented public API when this account has an org API key:
+	// it streams native SSE deltas (first byte well under a second) instead of
+	// polling every couple of seconds. Accounts without a key keep the polling
+	// path, so an un-migrated auths directory still works.
+	if acc.APIKey != "" {
+		err := s.streamViaPublic(ctx, acc.APIKey, jamID, emit)
+		if err == nil {
+			log.Printf("chat: jam=%s done via public SSE", jamID)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		// A broken/failed stream is not worth retrying through the slower path
+		// unless it failed before producing anything.
+		log.Printf("chat: jam=%s public SSE failed (%v); falling back to polling", jamID, err)
+	}
+
 	poll := s.cfg.Upstream.PollInterval.Std()
 	if poll <= 0 {
 		poll = 1200 * time.Millisecond
@@ -309,6 +328,61 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key, prompt, mo
 		case <-time.After(poll):
 		}
 	}
+}
+
+// errStopStream ends the SSE read loop early; it is not a failure.
+var errStopStream = errors.New("stop stream")
+
+// streamViaPublic relays the thread's native SSE stream from the public API,
+// emitting text as it arrives.
+//
+// The public API authenticates with the account's org API key, so this path
+// never touches the rotating session JWT. It returns an error before emitting
+// anything when the stream is unusable, which lets the caller fall back to
+// polling; once text has been emitted it returns nil, because a retry would
+// duplicate output the client has already seen.
+func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID string, emit func(string) error) error {
+	pub := publicapi.New(s.cfg, apiKey)
+	acc := publicapi.NewAccumulator()
+
+	turn := s.cfg.Upstream.TurnTimeout.Std()
+	if turn <= 0 {
+		turn = 10 * time.Minute
+	}
+	turnCtx, cancel := context.WithTimeout(ctx, turn)
+	defer cancel()
+
+	emitted := 0
+	err := pub.StreamThread(turnCtx, jamID, func(f publicapi.Frame) error {
+		delta, ferr := acc.Frame(f)
+		if ferr != nil {
+			return ferr
+		}
+		if delta != "" {
+			emitted++
+			if e := emit(delta); e != nil {
+				return e
+			}
+		}
+		if acc.Done() {
+			return errStopStream
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, errStopStream) {
+		if emitted > 0 {
+			log.Printf("chat: jam=%s SSE ended with %v after %d chunks; keeping partial answer", jamID, err, emitted)
+			return nil
+		}
+		return err
+	}
+	if acc.Err() != nil {
+		return acc.Err()
+	}
+	if acc.Text() == "" {
+		return fmt.Errorf("public stream produced no text")
+	}
+	return nil
 }
 
 // flushProse emits buffered text-block output when message_user never spoke

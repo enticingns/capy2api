@@ -237,6 +237,39 @@ func (c *Client) ListDevices(ctx context.Context, jwt, orgID string) ([]Device, 
 	return out, nil
 }
 
+// MintAPIKey creates an org API key for the public API and returns its
+// plaintext. Capy only ever returns the secret once, so the caller must store
+// it; a lost key has to be minted again.
+//
+// The public API authenticates with this key rather than the rotating Clerk
+// session JWT, which is what makes native SSE streaming practical.
+func (c *Client) MintAPIKey(ctx context.Context, jwt, orgID, name string) (string, error) {
+	if orgID == "" {
+		return "", fmt.Errorf("org id required")
+	}
+	if name == "" {
+		name = "capy2api"
+	}
+	st, body, err := c.do(ctx, http.MethodPost, "/orgs/"+orgID+"/api-keys", jwt,
+		map[string]string{"name": name})
+	if err != nil {
+		return "", err
+	}
+	if st != http.StatusOK && st != http.StatusCreated {
+		return "", statusErr("POST /app/orgs/{org}/api-keys", st, body)
+	}
+	var out struct {
+		Plaintext string `json:"plaintext"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		return "", fmt.Errorf("parse api key: %w", err)
+	}
+	if !strings.HasPrefix(out.Plaintext, "capy_") {
+		return "", fmt.Errorf("upstream returned no capy_ api key")
+	}
+	return out.Plaintext, nil
+}
+
 // Pricing is a model's per-million-token cost, in Capy credits.
 type Pricing struct {
 	Input     float64 `json:"input"`

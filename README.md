@@ -18,9 +18,13 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 - `GET /healthz` / `GET /status` —— 探活与账号池状态
 - **`/panel/` 管理面板** —— 账号增删启停、健康探测、模型策略，同一个 API key 鉴权
 - **面板内直接登录加号** —— 邮箱 + 密码，不需要桌面端、不需要 Windows
+- **原生 SSE** —— 走 Capy 官方公开 API（`/api/v1`）读流，轮次结束信号精确
 - 多账号轮转：加权随机 / 轮询 / 顺序耗尽，带冷却、熔断、连败降权
 - 会话粘性：同一对话复用同一个 Capy thread
 - **只反代免费模型**：付费模型一律 403，不会打到上游
+
+> 流式是**按消息**而不是按 token：Capy 的免费模型在服务端产出完整答案后一次性回报，
+> 上游没有 token 级增量。这一点无法通过换传输解决，实测见 `docs/PROTOCOL.md` §9.3。
 
 ## 快速开始
 
@@ -123,7 +127,8 @@ internal/
   capyauth/    Clerk：client JWT → session JWT，以及无头密码/验证码登录
   capyprofile/ 读取本机 Capy profile（DPAPI 解密，带平台构建标签）
   panel/       管理面板：账号 CRUD、登录、模型策略
-  upstream/    Capy 业务 API 客户端、事件解析、模型与设备列表
+  publicapi/   Capy 官方公开 API：原生 SSE 流、消息、文件、用量
+  upstream/    Capy 业务 API 客户端（/app）、事件解析、模型与设备列表
   pool/        多账号池
   server/      OpenAI 兼容面
   store/       账号持久化
@@ -135,13 +140,16 @@ docs/          协议与部署文档
 
 ## 已知限制
 
-- **不是 token 级流式**：Capy 事件按消息推送，流式粒度是一次 `message_user`。
+- **不是 token 级流式**：Capy 的免费模型整段回报答案（实测三个模型都只发一个
+  `assistant` 帧），换传输也解决不了。
 - **工具调用未透传**：客户端传的 `tools` 会被忽略；Capy 的 agent 工具体系与之不同。
-- **多模态未验证**：`files` 的 presign 上传流程未打通。
+- **多模态未验证**：`/api/v1/files` 的 presign 上传流程已知（文档清楚），但没实测。
 - **run 在你自己机器上执行**：thread 绑定 `deviceId`，agent 会在该设备上跑。
   登录方式添加的账号会从组织的设备列表里挑一台，所以那个组织下必须已经有设备。
 - **邮箱验证码登录只做了单测**：密码登录是真机跑通的，验证码那条缺端到端验证。
 - **不能注册**：Clerk 的 sign-up 要 captcha。
+- **建线程必须走 `/app`**：公开的 `POST /api/v1/threads` 要求 project，而免费账号
+  的组织里通常没有 project。
 
 ## 隐私防护
 
