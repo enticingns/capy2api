@@ -16,6 +16,11 @@ capture/_capy.err
 capture/*.log
 capture/__pycache__/
 
+# ---- project-specific secret patterns ---------------------------------------
+# Deployment-specific values (a host's password, one machine's client id) live
+# here as `name=regex`, never in the committed scanners themselves.
+scripts/.local-secrets
+
 # ---- build artifacts --------------------------------------------------------
 *.exe
 *.exe~

@@ -127,12 +127,17 @@ docs/          协议与部署文档
 python scripts/privacy_scan.py            # 已跟踪 + 已暂存
 python scripts/privacy_scan.py --all      # 整个工作树
 python scripts/privacy_scan.py --msg "提交信息"
+python scripts/scan_history.py            # 全部历史 blob（改文件不抹历史）
 ```
 
-命中即停：修掉、重扫、再提交。CI 里同样会跑（`.github/workflows/privacy-scan.yml`）。
+命中即停：修掉、重扫、再提交。CI 里跑 `privacy_scan.py`（`.github/workflows/privacy-scan.yml`）。
 
-`scripts/privacy_scan.py` 只报 `文件:行号 [规则名]`，**从不打印命中的值**——
-扫描脚本本身是公开的，它不能成为泄露源。
+`scan_history.py` 是单独的一道：**修掉当前文件不会让旧提交里的内容消失**，
+按 SHA 仍可取到。所以把仓库改成公开之前，必须扫一遍全部历史。
+
+两个脚本都只报 `文件:行号 [规则名]`，**从不打印命中的值**——
+扫描脚本本身是公开的，它不能成为泄露源。扫到 0 个文件时它们会报错退出
+（退出码 2），而不是报告 "OK"：静默空扫是最危险的失败方式，它给的是虚假保证。
 
 `.gitignore` 挡住的目录：`auths/`（账号 client JWT）、`config.json`（api_key）、
 `_test/`、`dist/`、`capture/out/`（抓包原始数据）、`data/`。

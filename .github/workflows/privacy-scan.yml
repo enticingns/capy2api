@@ -24,3 +24,10 @@ jobs:
         env:
           COMMIT_MSG: ${{ github.event.head_commit.message }}
         run: python scripts/privacy_scan.py --msg "$COMMIT_MSG"
+
+      # Fixing a file does not remove it from older commits; a leak stays
+      # readable by SHA. Check the whole history, not just the tip.
+      - name: Scan full git history
+        run: |
+          git fetch --unshallow 2>/dev/null || true
+          python scripts/scan_history.py
