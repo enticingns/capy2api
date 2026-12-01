@@ -130,6 +130,10 @@ function renderAccounts(list) {
     const st = document.createElement('div');
     if (!a.enabled) st.append(pill('已禁用', 'off'));
     else st.append(pill(a.healthy ? '可用' : '异常', a.healthy ? 'ok' : 'bad'));
+    // Which transport this account uses matters to the operator: SSE streams
+    // over the documented public API, polling is the slower fallback.
+    st.append(document.createTextNode(' '), pill(a.has_api_key ? 'SSE' : '轮询',
+      a.has_api_key ? 'ok' : 'warn'));
     if (a.in_flight) st.append(document.createTextNode(' '), text(a.in_flight + ' 进行中', 'muted'));
     if (a.fails) st.append(document.createTextNode(' '), text('失败 ' + a.fails, 'muted'));
     if (a.warnings && a.warnings.length) {
@@ -230,6 +234,30 @@ async function setEnabled(uid, on) {
   await api('/panel/api/accounts/' + encodeURIComponent(uid) + '/' + (on ? 'enable' : 'disable'), { method: 'POST' });
   toast(on ? '已启用' : '已禁用', 'ok');
   await load();
+}
+
+// testAll probes every account in sequence. Sequential on purpose: each probe
+// costs a real round trip to Capy, and firing them together makes the failures
+// harder to attribute.
+async function testAll() {
+  const o = await api('/panel/api/overview');
+  const list = o.accounts || [];
+  if (!list.length) { toast('没有账号', 'err'); return; }
+  let ok = 0;
+  const bad = [];
+  for (let i = 0; i < list.length; i++) {
+    const a = list[i];
+    toast('测试中 ' + (i + 1) + '/' + list.length + ' · ' + (a.email || a.uid), '');
+    try {
+      const r = await api('/panel/api/accounts/' + encodeURIComponent(a.uid) + '/test', { method: 'POST' });
+      if (r.ok) ok++; else bad.push((a.email || a.uid) + '：' + r.stage + ' ' + r.error);
+    } catch (e) {
+      bad.push((a.email || a.uid) + '：' + e.message);
+    }
+  }
+  await load();
+  if (bad.length) toast(ok + ' 个正常，' + bad.length + ' 个失败 — ' + bad[0], 'err');
+  else toast('全部正常（' + ok + ' 个）', 'ok');
 }
 
 async function removeAccount(uid) {
@@ -377,6 +405,10 @@ $('keyInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('key
 $('logoutBtn').onclick = () => { localStorage.removeItem(KEY_STORE); showGate(); };
 $('refreshBtn').onclick = async () => {
   try { await load(); toast('已刷新', 'ok'); } catch (e) { toast(e.message, 'err'); }
+};
+$('testAllBtn').onclick = async () => {
+  $('testAllBtn').disabled = true;
+  try { await testAll(); } catch (e) { toast(e.message, 'err'); } finally { $('testAllBtn').disabled = false; }
 };
 $('addBtn').onclick = async () => {
   $('addBtn').disabled = true;

@@ -143,6 +143,9 @@ type accountView struct {
 	LastError string    `json:"last_error,omitempty"`
 	LastUsed  time.Time `json:"last_used,omitempty"`
 	CreatedAt time.Time `json:"created_at"`
+	// HasAPIKey reports whether this account streams over the public API
+	// (native SSE) rather than the polling fallback.
+	HasAPIKey bool `json:"has_api_key"`
 	// Warnings are operator-actionable problems that do not block saving.
 	Warnings []string `json:"warnings,omitempty"`
 }
@@ -158,7 +161,7 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		v := accountView{
 			UID: a.UID, Email: a.Email, Name: a.Name,
 			SessionID: a.SessionID, OrgIDs: a.OrgIDs, DeviceID: a.DeviceID,
-			Enabled: a.Enabled, CreatedAt: a.CreatedAt,
+			Enabled: a.Enabled, CreatedAt: a.CreatedAt, HasAPIKey: a.APIKey != "",
 		}
 		if len(a.OrgIDs) == 0 {
 			v.Warnings = append(v.Warnings, "no organization bound")
