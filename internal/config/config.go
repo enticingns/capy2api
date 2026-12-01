@@ -144,7 +144,7 @@ func Load(path string) (*Config, bool, error) {
 		// Env overrides apply on first run too, so CAPY2API_* set before the
 		// first boot take effect on the generated config.
 		c.applyEnv()
-		if err := c.save(path); err != nil {
+		if err := c.Save(path); err != nil {
 			return nil, false, err
 		}
 		fmt.Printf("capy2api: generated %s with a fresh api_key (printed once):\n  %s\n", path, key)
@@ -162,7 +162,13 @@ func Load(path string) (*Config, bool, error) {
 	return c, false, nil
 }
 
-func (c *Config) save(path string) error {
+// Save writes the config back to path.
+//
+// Exported so the panel can persist model-policy changes without a restart.
+// The write is direct rather than tmp+rename because the file is small and a
+// torn write only costs a rebuild from defaults; the auth directory, where a
+// torn write would cost an account, uses the atomic path in internal/store.
+func (c *Config) Save(path string) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}

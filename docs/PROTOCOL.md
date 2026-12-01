@@ -48,6 +48,75 @@ Content-Type: application/json
 
 后两行是最隐蔽的坑：**token 能拿到、格式完全正常、长度只差 25 字符，但业务 API 全 401**。
 
+### 1.4 无头登录（邮箱 + 密码）
+
+面板添加账号不需要桌面端，也不需要在装有 Capy 的机器上导入。Clerk 的登录
+可以直接调，实测 2026-12-01 通过。
+
+**两步，且两步都必须是 form 编码**：
+
+```http
+# step 1：提交 identifier（不发信，只创建 attempt）
+POST https://clerk.capy.ai/v1/client/sign_ins
+Content-Type: application/x-www-form-urlencoded
+
+identifier=<email>
+```
+
+→ `200`，`response.id` 是 `sia_...`，`response.status` 变成 `needs_first_factor`，
+**client JWT 在响应头 `Authorization` 里**（518 字节）。
+
+```http
+# step 2：把密码作为第一因子提交
+POST https://clerk.capy.ai/v1/client/sign_ins/{sia_id}/attempt_first_factor
+Authorization: Bearer <step 1 拿到的 client JWT>
+Content-Type: application/x-www-form-urlencoded
+
+strategy=password&password=<password>
+```
+
+→ `200`，`response.status=complete`，`response.created_session_id` 就是 `sess_...`。
+响应头里会返回**轮换后的新 client JWT**，要存这一个。
+
+四个必须记住的点，每一个都在实测中误导过我：
+
+| 坑 | 现象 | 正确做法 |
+|---|---|---|
+| 子路径名 | `attempts/first_factor` 一律 404 | 是 `attempt_first_factor`，直接在 sia id 下面 |
+| 编码 | 用 JSON 发 step 1 得到 200 + `needs_identifier`，看起来像"账号不存在" | **form 编码**；JSON 会让 identifier 被静默忽略 |
+| `Origin` 头 | 带上 Origin 后仍 200，但响应头不再返回 client JWT | 登录调用**不要**带 Origin（与 §1.3 的 token 换取正好相反） |
+| 一次合一 | `{identifier, password}` 一起发仍停在 `needs_identifier` | 必须分两次调用 |
+
+路径与编码的来源不是猜的：`clerk-js@6.48.1` 的
+`SignIn.attemptFirstFactor` 调用 `_basePost({action:"attempt_first_factor"})`，
+而 `SignIn.pathRoot = "/client/sign_ins"`。
+
+**注册不可用**：`POST /v1/client/sign_ups` 返回
+`captcha_missing_token`，所以只能登录已存在的账号。
+
+**邮箱验证码**（`strategy=email_code`）走完全相同的两步，step 2 的 body 换成
+`strategy=email_code&code=<6位>`；gateway 里两条路都实现了，但验证码那条只做了
+单元测试，没有真机跑过。
+
+### 1.5 登录后必补 device_id
+
+登录只给你 session 和 org，**不给你 device**，而创建 thread 必须有：
+
+```
+POST /app/orgs/{org}/jams -> 400 capy/InvalidRequest
+  "A thread without a project runs in a new folder on a device"
+```
+
+从组织里挑一台设备即可：
+
+```http
+GET /app/orgs/{org}/devices
+```
+
+返回数组，含 `id`、`connected`、`lastConnectedAt`、`revokedAt`。
+优先选 `connected=true`、未撤销、最近连接的那台。桌面端导入所得
+的 device id（`device-ids.json`）与这里是同一个值。
+
 ---
 
 ## 2. 业务 API

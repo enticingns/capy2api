@@ -16,22 +16,41 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 - `POST /v1/chat/completions` —— 流式与非流式，UTF-8 无损
 - `GET /v1/models` —— 自动发现当前账号的免费模型
 - `GET /healthz` / `GET /status` —— 探活与账号池状态
+- **`/panel/` 管理面板** —— 账号增删启停、健康探测、模型策略，同一个 API key 鉴权
+- **面板内直接登录加号** —— 邮箱 + 密码，不需要桌面端、不需要 Windows
 - 多账号轮转：加权随机 / 轮询 / 顺序耗尽，带冷却、熔断、连败降权
 - 会话粘性：同一对话复用同一个 Capy thread
 - **只反代免费模型**：付费模型一律 403，不会打到上游
 
 ## 快速开始
 
-### 1. 从本机 Capy 导入账号
+### 1. 加账号
+
+三种方式，按方便程度排：
+
+**① 面板里直接登录**（最省事，无需桌面端）
+
+打开 `http://<host>:8791/panel/`，输入 API key，在「账号登录」填邮箱 + 密码。
+gateway 直接向 Clerk 换到 session，并从组织的设备列表自动补上 `device_id`。
+仅能登录已存在的账号——Clerk 注册要求 captcha。
+
+**② 从本机 Capy 导入**（gateway 跑在有 Capy 的 Windows 上时）
+
+打开面板 → 「本机导入」，或命令行：
 
 ```powershell
-# 需要已登录的 Capy 桌面端
 go build -o capy2api-import.exe ./cmd/import
 .\capy2api-import.exe -profile "$env:APPDATA\Capy" -auths .\auths
 ```
 
 导入工具用 DPAPI + AES-256-GCM 解开 Capy 的 safeStorage 凭证，
 取出长期 client JWT 写入 `auths/`。**这个目录就是账号钥匙，别提交、别外传。**
+
+**③ 跨机粘贴**
+
+在没有 Capy 的机器上执行 `capy2api-import.exe -dump`，把输出的 JSON
+粘进面板「粘贴凭据」。`-dump` 是唯一会把 client JWT 打到 stdout 的地方，
+因为跨机搬运只能这么办。
 
 ### 2. 预检
 
@@ -97,18 +116,20 @@ curl http://127.0.0.1:8791/v1/chat/completions \
 
 ```
 cmd/
-  server/      主程序
-  import/      从 Capy 桌面端导入账号（Windows）
+  server/      主程序（HTTP + 面板）
+  import/      从 Capy 桌面端导入账号（Windows），-dump 供跨机搬运
   verify/      协议预检 / 只读自检
 internal/
-  capyauth/    Clerk client JWT → session JWT
-  upstream/    Capy 业务 API 客户端、事件解析、模型判定
+  capyauth/    Clerk：client JWT → session JWT，以及无头密码/验证码登录
+  capyprofile/ 读取本机 Capy profile（DPAPI 解密，带平台构建标签）
+  panel/       管理面板：账号 CRUD、登录、模型策略
+  upstream/    Capy 业务 API 客户端、事件解析、模型与设备列表
   pool/        多账号池
   server/      OpenAI 兼容面
   store/       账号持久化
   config/      配置（含可读时长类型）
 capture/       mitmproxy 抓包套件
-scripts/       privacy_scan.py
+scripts/       privacy_scan.py / scan_history.py
 docs/          协议与部署文档
 ```
 
@@ -117,7 +138,10 @@ docs/          协议与部署文档
 - **不是 token 级流式**：Capy 事件按消息推送，流式粒度是一次 `message_user`。
 - **工具调用未透传**：客户端传的 `tools` 会被忽略；Capy 的 agent 工具体系与之不同。
 - **多模态未验证**：`files` 的 presign 上传流程未打通。
-- **run 在你自己机器上执行**：thread 绑定 `deviceId`，agent 会在你登录 Capy 的那台机器上跑。
+- **run 在你自己机器上执行**：thread 绑定 `deviceId`，agent 会在该设备上跑。
+  登录方式添加的账号会从组织的设备列表里挑一台，所以那个组织下必须已经有设备。
+- **邮箱验证码登录只做了单测**：密码登录是真机跑通的，验证码那条缺端到端验证。
+- **不能注册**：Clerk 的 sign-up 要 captcha。
 
 ## 隐私防护
 

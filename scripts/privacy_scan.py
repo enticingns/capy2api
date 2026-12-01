@@ -49,7 +49,10 @@ RULES: list[tuple[str, str, str]] = [
      "a private key block"),
 
     # --- personal / infrastructure -------------------------------------------
-    ("email", r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.(?:com|net|org|cn|io|dev|ai)\b",
+    # example.com/.org/.net are the reserved documentation domains, so test
+    # fixtures and UI placeholders use them and they are not a leak.
+    ("email", r"\b[A-Za-z0-9._%+-]+@(?!(?:example\.(?:com|org|net)|localhost)\b)"
+              r"[A-Za-z0-9.-]+\.(?:com|net|org|cn|io|dev|ai)\b",
      "an email address"),
     ("public-ipv4", r"\b(?!10\.|127\.|0\.|169\.254\.|192\.168\.)"
                     r"(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
@@ -57,8 +60,10 @@ RULES: list[tuple[str, str, str]] = [
      "a public IPv4 address"),
     ("windows-user-path", r"[A-Za-z]:\\+Users\\+[^\\\s\"']+",
      "a local Windows profile path"),
-    ("ssh-password", r"(?i)\b(?:sshpass|password|passwd)\s*[:=]\s*\S{8,}",
-     "an inline password"),
+    # Only a quoted literal counts. Assignments like
+    # `const password = $('x').value` are code, not a credential.
+    ("inline-password", r"(?i)\b(?:sshpass|password|passwd)\s*[:=]\s*[\"'][^\"']{8,}[\"']",
+     "an inline password literal"),
 ]
 
 # Files that legitimately contain identifier-shaped strings.
@@ -73,6 +78,11 @@ SKIP_DIRS = {
     ".git", "node_modules", "__pycache__", "dist",
     "out", "auths", "data", "_test", "_re",
 }
+
+# Files never scanned even with --all: this is where project-specific patterns
+# live, so scanning it would always report the patterns themselves.
+SKIP_FILES = {"scripts/.local-secrets", "scripts/privacy_scan.py",
+              "scripts/scan_history.py"}
 
 # Rules that are too noisy to apply to this project's own docs/tests.
 # model ids look like "vendor/model"; ipv4 in docs is often a placeholder.
@@ -128,7 +138,10 @@ def walk_files(root: str) -> list[str]:
     for dirpath, dirnames, filenames in os.walk(root):
         dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS and not d.startswith(".git")]
         for name in filenames:
-            result.append(os.path.relpath(os.path.join(dirpath, name), root))
+            rel = os.path.relpath(os.path.join(dirpath, name), root)
+            if rel.replace("\\", "/") in SKIP_FILES:
+                continue
+            result.append(rel)
     return sorted(result)
 
 

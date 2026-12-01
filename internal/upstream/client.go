@@ -176,6 +176,67 @@ func (c *Client) GetMe(ctx context.Context, jwt string) (*Me, error) {
 	return out, nil
 }
 
+// Organization is one entry of GET /app/organizations.
+type Organization struct {
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	AccessLevel string `json:"accessLevel"`
+}
+
+// ListOrganizations returns the orgs this account can route through.
+//
+// The first entry is what the account routes by default, which is why imports
+// store the whole list rather than a single id.
+func (c *Client) ListOrganizations(ctx context.Context, jwt string) ([]Organization, error) {
+	st, body, err := c.do(ctx, http.MethodGet, "/organizations", jwt, nil)
+	if err != nil {
+		return nil, err
+	}
+	if st != http.StatusOK {
+		return nil, statusErr("GET /app/organizations", st, body)
+	}
+	var out []Organization
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("parse organizations: %w", err)
+	}
+	return out, nil
+}
+
+// Device is one entry of GET /app/orgs/{org}/devices.
+//
+// Threads carry a deviceId, and Capy rejects a thread with no device
+// ("A thread without a project runs in a new folder on a device"), so the
+// gateway needs one per account before it can start anything.
+type Device struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	Hostname        string `json:"hostname"`
+	OS              string `json:"os"`
+	Arch            string `json:"arch"`
+	Connected       bool   `json:"connected"`
+	RevokedAt       string `json:"revokedAt"`
+	LastConnectedAt string `json:"lastConnectedAt"`
+}
+
+// ListDevices returns the devices enrolled in an org.
+func (c *Client) ListDevices(ctx context.Context, jwt, orgID string) ([]Device, error) {
+	if orgID == "" {
+		return nil, fmt.Errorf("org id required")
+	}
+	st, body, err := c.do(ctx, http.MethodGet, "/orgs/"+orgID+"/devices", jwt, nil)
+	if err != nil {
+		return nil, err
+	}
+	if st != http.StatusOK {
+		return nil, statusErr("GET /app/orgs/{org}/devices", st, body)
+	}
+	var out []Device
+	if err := json.Unmarshal(body, &out); err != nil {
+		return nil, fmt.Errorf("parse devices: %w", err)
+	}
+	return out, nil
+}
+
 // Pricing is a model's per-million-token cost, in Capy credits.
 type Pricing struct {
 	Input     float64 `json:"input"`

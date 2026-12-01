@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>capy2api 面板</title>
+<style>
+  :root {
+    --bg: #0f1115; --panel: #171a21; --line: #262b36; --text: #e6e9ef;
+    --muted: #8b93a7; --accent: #4f8cff; --ok: #35c07f; --warn: #e0a83a; --bad: #e05555;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--text);
+    font: 14px/1.55 ui-sans-serif, system-ui, "Segoe UI", "Microsoft YaHei", sans-serif;
+  }
+  header {
+    display: flex; align-items: center; gap: 12px;
+    padding: 14px 20px; border-bottom: 1px solid var(--line); background: var(--panel);
+    position: sticky; top: 0; z-index: 10;
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; letter-spacing: .2px; }
+  header .spacer { flex: 1; }
+  main { padding: 20px; max-width: 1180px; margin: 0 auto; }
+  section {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 10px; margin-bottom: 18px; overflow: hidden;
+  }
+  section > h2 {
+    margin: 0; padding: 12px 16px; font-size: 13px; font-weight: 600;
+    color: var(--muted); text-transform: uppercase; letter-spacing: .6px;
+    border-bottom: 1px solid var(--line);
+  }
+  .pad { padding: 16px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 12px; color: var(--muted); font-weight: 600; }
+  tr:last-child td { border-bottom: none; }
+  code, .mono { font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12px; }
+  .muted { color: var(--muted); }
+  .pill {
+    display: inline-block; padding: 1px 8px; border-radius: 999px;
+    font-size: 11px; font-weight: 600; border: 1px solid transparent;
+  }
+  .pill.ok { color: var(--ok); border-color: rgba(53,192,127,.35); background: rgba(53,192,127,.1); }
+  .pill.bad { color: var(--bad); border-color: rgba(224,85,85,.35); background: rgba(224,85,85,.1); }
+  .pill.warn { color: var(--warn); border-color: rgba(224,168,58,.35); background: rgba(224,168,58,.1); }
+  .pill.off { color: var(--muted); border-color: var(--line); }
+  button {
+    font: inherit; padding: 6px 12px; border-radius: 7px; cursor: pointer;
+    background: #222834; color: var(--text); border: 1px solid var(--line);
+  }
+  button:hover { border-color: #3a4459; }
+  button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  button.danger { color: var(--bad); border-color: rgba(224,85,85,.4); }
+  button:disabled { opacity: .5; cursor: default; }
+  input, textarea, select {
+    font: inherit; width: 100%; padding: 8px 10px; border-radius: 7px;
+    background: #10141b; color: var(--text); border: 1px solid var(--line);
+  }
+  textarea { min-height: 110px; resize: vertical; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 4px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; }
+  .row > * { flex: 1 1 220px; }
+  .tabs { display: flex; gap: 6px; padding: 12px 16px 0; }
+  .tabs button { border-radius: 7px 7px 0 0; border-bottom-color: transparent; }
+  .tabs button[aria-selected="true"] { background: #10141b; border-color: var(--line); border-bottom-color: #10141b; }
+  .tabpane { padding: 16px; border-top: 1px solid var(--line); }
+  .hidden { display: none !important; }
+  #toast {
+    position: fixed; right: 18px; bottom: 18px; max-width: 420px;
+    padding: 10px 14px; border-radius: 9px; background: #1d2431;
+    border: 1px solid var(--line); box-shadow: 0 8px 28px rgba(0,0,0,.45);
+    opacity: 0; transform: translateY(8px); transition: .18s; pointer-events: none;
+  }
+  #toast.show { opacity: 1; transform: none; }
+  #toast.err { border-color: rgba(224,85,85,.5); }
+  #toast.ok { border-color: rgba(53,192,127,.5); }
+  .gate { max-width: 380px; margin: 14vh auto; }
+  .kv { display: grid; grid-template-columns: 130px 1fr; gap: 4px 12px; font-size: 13px; }
+  .kv div:nth-child(odd) { color: var(--muted); }
+  .warnlist { margin: 4px 0 0; padding-left: 16px; font-size: 12px; color: var(--warn); }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>capy2api</h1>
+  <span class="pill off" id="acctBadge">—</span>
+  <div class="spacer"></div>
+  <button id="refreshBtn">刷新</button>
+  <button id="logoutBtn" class="hidden">退出</button>
+</header>
+
+<!-- key gate ---------------------------------------------------------------->
+<div id="gate" class="gate hidden">
+  <section>
+    <h2>访问密钥</h2>
+    <div class="pad">
+      <label for="keyInput">API Key</label>
+      <input id="keyInput" type="password" placeholder="sk-capy-..." autocomplete="off">
+      <p class="muted" style="font-size:12px">与 <code>/v1/*</code> 使用同一个 key。只存在本浏览器 localStorage。</p>
+      <button id="keySubmit" class="primary" style="width:100%;margin-top:8px">进入</button>
+    </div>
+  </section>
+</div>
+
+<main id="app" class="hidden">
+
+  <section>
+    <h2>状态</h2>
+    <div class="pad kv" id="summary"><div class="muted">加载中…</div></div>
+  </section>
+
+  <section>
+    <h2>账号</h2>
+    <table>
+      <thead>
+        <tr>
+          <th>账号</th><th>会话 / 组织</th><th>状态</th><th>动作</th>
+        </tr>
+      </thead>
+      <tbody id="acctBody"></tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>添加账号</h2>
+    <div class="tabs" role="tablist">
+      <button role="tab" aria-selected="true" data-tab="login">账号登录</button>
+      <button role="tab" aria-selected="false" data-tab="paste">粘贴凭据</button>
+      <button role="tab" aria-selected="false" data-tab="import">本机导入</button>
+    </div>
+
+    <div class="tabpane" id="pane-login">
+      <p class="muted" style="margin-top:0">
+        直接向 Capy 登录并添加账号，不需要桌面端、不需要 Windows。
+        仅能登录<strong>已存在</strong>的账号（Clerk 注册要求 captcha）。
+        密码只透传给 Clerk，不落盘、不入日志。
+      </p>
+      <div class="row">
+        <div>
+          <label for="loginEmail">邮箱</label>
+          <input id="loginEmail" type="email" placeholder="you@example.com" autocomplete="username">
+        </div>
+        <div>
+          <label for="loginPassword">密码</label>
+          <input id="loginPassword" type="password" placeholder="••••••••" autocomplete="current-password">
+        </div>
+      </div>
+      <div style="margin-top:12px">
+        <button id="pwdLoginBtn" class="primary">密码登录</button>
+      </div>
+
+      <p class="muted" style="margin:16px 0 8px;border-top:1px solid var(--line);padding-top:14px">
+        没有密码、或想用验证码登录：
+      </p>
+      <div style="display:flex;gap:8px;align-items:center">
+        <button id="sendCodeBtn">发送验证码</button>
+        <span id="codeHint" class="muted" style="font-size:12px"></span>
+      </div>
+
+      <div id="codeRow" class="hidden">
+        <div class="row" style="margin-top:12px">
+          <div>
+            <label for="loginCode">验证码（6 位，10 分钟内有效）</label>
+            <input id="loginCode" inputmode="numeric" autocomplete="one-time-code" placeholder="123456">
+          </div>
+          <div style="flex:0 0 auto;align-self:flex-end">
+            <button id="verifyCodeBtn" class="primary">完成登录</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div class="tabpane hidden" id="pane-paste">
+      <p class="muted" style="margin-top:0">
+        从任意机器取值：<code>capy2api-import.exe -dump</code>，把输出整段粘到下面，
+        或分别填 session_id 与 client_jwt。
+      </p>
+      <label for="pasteJson">dump 输出（JSON，可选）</label>
+      <textarea id="pasteJson" placeholder='{"uid":"...","session_id":"sess_...","client_jwt":"eyJ...","org_ids":["org_..."],"device_id":"device_..."}'></textarea>
+      <div class="row" style="margin-top:10px">
+        <div>
+          <label for="pasteSid">session_id</label>
+          <input id="pasteSid" placeholder="sess_..." autocomplete="off">
+        </div>
+        <div>
+          <label for="pasteJwt">client_jwt</label>
+          <input id="pasteJwt" placeholder="eyJ..." autocomplete="off">
+        </div>
+      </div>
+      <label for="pasteDevice">device_id（可选，创建会话必需）</label>
+      <input id="pasteDevice" placeholder="device_..." autocomplete="off">
+      <div style="margin-top:12px">
+        <button id="addBtn" class="primary">验证并添加</button>
+      </div>
+    </div>
+
+    <div class="tabpane hidden" id="pane-import">
+      <p class="muted" style="margin-top:0">
+        仅当网关运行在装有 Capy 的 Windows 机器上时可用。
+        读取 <code>%APPDATA%\Capy</code>，用 DPAPI 解密后导入。
+      </p>
+      <label for="profileDir">profile 目录（留空用默认）</label>
+      <input id="profileDir" placeholder="%APPDATA%\Capy">
+      <div style="margin-top:12px">
+        <button id="importBtn" class="primary">从本机导入</button>
+      </div>
+    </div>
+  </section>
+
+  <section>
+    <h2>免费模型</h2>
+    <div class="pad" id="modelList"><span class="muted">加载中…</span></div>
+  </section>
+
+  <section>
+    <h2>模型策略</h2>
+    <div class="pad">
+      <label style="display:flex;align-items:center;gap:8px;color:var(--text)">
+        <input type="checkbox" id="adsOnly" style="width:auto">
+        只服务免费模型（付费模型返回 403）
+      </label>
+      <label for="allowList">手动放行（每行一个，非空则覆盖自动发现）</label>
+      <textarea id="allowList" style="min-height:70px"></textarea>
+      <label for="hiddenList">隐藏（每行一个）</label>
+      <textarea id="hiddenList" style="min-height:70px"></textarea>
+      <div style="margin-top:12px"><button id="saveCfg" class="primary">保存</button></div>
+    </div>
+  </section>
+
+</main>
+
+<div id="toast"></div>
+<script src="/panel/app.js"></script>
+</body>
+</html>

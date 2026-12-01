@@ -51,6 +51,27 @@ func (e *Entry) InFlight() int {
 	return e.inFlight
 }
 
+// Fails returns the consecutive-failure count used for weighting and breaking.
+func (e *Entry) Fails() int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.fails
+}
+
+// LastError returns the most recent upstream error text, for the panel.
+func (e *Entry) LastError() string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastErr
+}
+
+// LastUsed returns when this account last served a request.
+func (e *Entry) LastUsed() time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lastUsed
+}
+
 // Pool is the rotation set.
 type Pool struct {
 	cfg      *config.Config
@@ -100,6 +121,20 @@ func (p *Pool) Count() int {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return len(p.entries)
+}
+
+// Get returns the entry for uid, or nil.
+func (p *Pool) Get(uid string) *Entry {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.entries[uid]
+}
+
+// Remove drops an entry (used after an account is deleted from the store).
+func (p *Pool) Remove(uid string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.entries, uid)
 }
 
 // Snapshot is a read-only view for the admin/status surface.

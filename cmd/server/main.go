@@ -15,6 +15,7 @@ import (
 
 	"capy2api/internal/capyauth"
 	"capy2api/internal/config"
+	"capy2api/internal/panel"
 	"capy2api/internal/pool"
 	"capy2api/internal/server"
 	"capy2api/internal/store"
@@ -47,8 +48,28 @@ func main() {
 	client := upstream.NewClient(cfg)
 	srv := server.New(cfg, p, authMgr, client)
 
+	// The panel writes config back to the path we loaded it from, so a policy
+	// change survives a restart. With -config="" that pointer is nil and the
+	// panel serves config read-only rather than pretending to save.
+	abs, _ := filepath.Abs(*configPath)
+	var saveCfg func(*config.Config) error
+	if *configPath != "" {
+		saveCfg = func(c *config.Config) error { return c.Save(abs) }
+	}
+	panelUI := panel.New(panel.Deps{
+		APIKey:     cfg.APIKey,
+		Store:      st,
+		Pool:       p,
+		Auth:       authMgr,
+		Client:     client,
+		Cfg:        cfg,
+		ConfigPath: abs,
+		SaveConfig: saveCfg,
+	})
+
 	mux := http.NewServeMux()
 	srv.Routes(mux)
+	panelUI.Routes(mux)
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,
@@ -59,8 +80,6 @@ func main() {
 		// No global WriteTimeout: long SSE streams would be killed.
 	}
 
-	// Absorb absolute config paths for the startup banner.
-	abs, _ := filepath.Abs(*configPath)
 	log.Printf("capy2api %s listening on %s (config=%s, auths=%s, accounts=%d)",
 		appVersion, cfg.Listen, abs, cfg.AuthDir, p.Count())
 

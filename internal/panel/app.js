@@ -1,0 +1,416 @@
+'use strict';
+
+// The key lives in localStorage only. It is never rendered into the page and
+// never sent anywhere except this gateway's own /panel/api/* routes.
+const KEY_STORE = 'capy2api.key';
+
+const $ = (id) => document.getElementById(id);
+
+function key() { return localStorage.getItem(KEY_STORE) || ''; }
+
+function toast(msg, kind) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.className = 'show ' + (kind || '');
+  clearTimeout(toast._t);
+  toast._t = setTimeout(() => { el.className = ''; }, 4200);
+}
+
+async function api(path, opts) {
+  const o = Object.assign({ headers: {} }, opts || {});
+  o.headers.Authorization = 'Bearer ' + key();
+  if (o.body && typeof o.body !== 'string') {
+    o.headers['Content-Type'] = 'application/json';
+    o.body = JSON.stringify(o.body);
+  }
+  const res = await fetch(path, o);
+  const text = await res.text();
+  let data = null;
+  try { data = text ? JSON.parse(text) : null; } catch (_) { data = { raw: text }; }
+  if (!res.ok) {
+    const msg = (data && data.error && data.error.message) || res.status + ' ' + res.statusText;
+    const err = new Error(msg);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+// ---- rendering --------------------------------------------------------------
+
+function pill(text, kind) {
+  const s = document.createElement('span');
+  s.className = 'pill ' + kind;
+  s.textContent = text;
+  return s;
+}
+
+function cell(parent, ...nodes) {
+  const td = document.createElement('td');
+  for (const n of nodes) td.append(n);
+  parent.append(td);
+  return td;
+}
+
+function text(s, cls) {
+  const el = document.createElement('span');
+  if (cls) el.className = cls;
+  el.textContent = s == null ? '' : String(s);
+  return el;
+}
+
+function mono(s) {
+  const el = document.createElement('span');
+  el.className = 'mono';
+  el.textContent = s;
+  return el;
+}
+
+function shortId(id) {
+  if (!id) return '';
+  return id.length <= 18 ? id : id.slice(0, 10) + '…' + id.slice(-6);
+}
+
+function renderSummary(o) {
+  const el = $('summary');
+  el.replaceChildren();
+  const rows = [
+    ['账号', String(o.accounts.length) + ' 个（池内 ' + o.pool.loaded + '）'],
+    ['轮转策略', o.pool.strategy],
+    ['模型策略', o.models.ads_only ? '仅免费模型' : '全部模型'],
+    ['免费模型', String((o.models.free || []).length) + ' 个'],
+    ['auths 目录', o.auth_dir],
+  ];
+  for (const [k, v] of rows) {
+    el.append(text(k), text(v));
+  }
+  const badge = $('acctBadge');
+  const healthy = o.accounts.filter((a) => a.enabled && a.healthy).length;
+  badge.textContent = healthy + '/' + o.accounts.length + ' 可用';
+  badge.className = 'pill ' + (healthy > 0 ? 'ok' : o.accounts.length ? 'bad' : 'off');
+}
+
+function renderAccounts(list) {
+  const body = $('acctBody');
+  body.replaceChildren();
+  if (!list.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 4;
+    td.append(text('还没有账号。用下面的两种方式之一添加。', 'muted'));
+    tr.append(td);
+    body.append(tr);
+    return;
+  }
+  for (const a of list) {
+    const tr = document.createElement('tr');
+
+    // account
+    const idCell = cell(tr, mono(shortId(a.uid)));
+    idCell.title = a.uid;
+    const sub = document.createElement('div');
+    sub.className = 'muted';
+    sub.style.fontSize = '12px';
+    sub.textContent = a.email || a.name || '—';
+    idCell.append(sub);
+
+    // session / orgs
+    const orgWrap = document.createElement('div');
+    orgWrap.append(mono(shortId(a.session_id)));
+    const orgs = document.createElement('div');
+    orgs.className = 'muted';
+    orgs.style.fontSize = '12px';
+    orgs.textContent = 'org: ' + (a.org_ids && a.org_ids.length ? a.org_ids.map(shortId).join(', ') : '未绑定')
+      + (a.device_id ? ' · device ✓' : ' · device ✗');
+    orgWrap.append(orgs);
+    cell(tr, orgWrap);
+
+    // status
+    const st = document.createElement('div');
+    if (!a.enabled) st.append(pill('已禁用', 'off'));
+    else st.append(pill(a.healthy ? '可用' : '异常', a.healthy ? 'ok' : 'bad'));
+    if (a.in_flight) st.append(document.createTextNode(' '), text(a.in_flight + ' 进行中', 'muted'));
+    if (a.fails) st.append(document.createTextNode(' '), text('失败 ' + a.fails, 'muted'));
+    if (a.warnings && a.warnings.length) {
+      const ul = document.createElement('ul');
+      ul.className = 'warnlist';
+      for (const w of a.warnings) {
+        const li = document.createElement('li');
+        li.textContent = w;
+        ul.append(li);
+      }
+      st.append(ul);
+    }
+    if (a.last_error) {
+      const d = document.createElement('div');
+      d.className = 'muted';
+      d.style.fontSize = '12px';
+      d.textContent = a.last_error;
+      st.append(d);
+    }
+    cell(tr, st);
+
+    // actions
+    const acts = document.createElement('div');
+    acts.className = 'row';
+    acts.style.gap = '6px';
+    acts.append(
+      actionBtn('测试', () => runTest(a.uid)),
+      actionBtn(a.enabled ? '禁用' : '启用', () => setEnabled(a.uid, !a.enabled)),
+      actionBtn('删除', () => removeAccount(a.uid), 'danger'),
+    );
+    cell(tr, acts);
+
+    body.append(tr);
+  }
+}
+
+function actionBtn(label, fn, cls) {
+  const b = document.createElement('button');
+  b.textContent = label;
+  if (cls) b.className = cls;
+  b.style.flex = '0 0 auto';
+  b.onclick = async () => {
+    b.disabled = true;
+    try { await fn(); } catch (e) { toast(e.message, 'err'); } finally { b.disabled = false; }
+  };
+  return b;
+}
+
+function renderModels(free) {
+  const el = $('modelList');
+  el.replaceChildren();
+  if (!free || !free.length) {
+    el.append(text('未发现免费模型（上游可能不可达）。', 'muted'));
+    return;
+  }
+  for (const m of free) {
+    const row = document.createElement('div');
+    row.style.display = 'flex';
+    row.style.gap = '10px';
+    row.style.alignItems = 'center';
+    row.style.padding = '4px 0';
+    row.append(mono(m.id));
+    row.append(pill(m.ads ? 'ads' : 'free', m.ads ? 'warn' : 'ok'));
+    if (m.name) row.append(text(m.name, 'muted'));
+    el.append(row);
+  }
+}
+
+// ---- actions ----------------------------------------------------------------
+
+async function load() {
+  const o = await api('/panel/api/overview');
+  renderSummary(o);
+  renderAccounts(o.accounts);
+  renderModels(o.models.free);
+  await loadConfig();
+}
+
+async function loadConfig() {
+  const c = await api('/panel/api/config');
+  $('adsOnly').checked = !!c.models.ads_only;
+  $('allowList').value = (c.models.allow || []).join('\n');
+  $('hiddenList').value = (c.models.hidden || []).join('\n');
+  $('saveCfg').disabled = !c.writable;
+  if (!c.writable) $('saveCfg').title = '启动时未指定 -config，配置不可写';
+}
+
+async function runTest(uid) {
+  const r = await api('/panel/api/accounts/' + encodeURIComponent(uid) + '/test', { method: 'POST' });
+  if (r.ok) {
+    toast('可用 · ' + r.ms + 'ms · ' + (r.email || '') + (r.free_models != null ? ' · 免费模型 ' + r.free_models : ''), 'ok');
+  } else {
+    toast('失败于 ' + r.stage + '：' + r.error, 'err');
+  }
+}
+
+async function setEnabled(uid, on) {
+  await api('/panel/api/accounts/' + encodeURIComponent(uid) + '/' + (on ? 'enable' : 'disable'), { method: 'POST' });
+  toast(on ? '已启用' : '已禁用', 'ok');
+  await load();
+}
+
+async function removeAccount(uid) {
+  if (!confirm('删除账号 ' + uid + '？\n这只会删除本机 auths 里的文件，不会影响 Capy 账号本身。')) return;
+  await api('/panel/api/accounts/' + encodeURIComponent(uid) + '/remove', { method: 'POST' });
+  toast('已删除', 'ok');
+  await load();
+}
+
+function parsePaste() {
+  const raw = $('pasteJson').value.trim();
+  let base = {};
+  if (raw) {
+    try { base = JSON.parse(raw); }
+    catch (_) { throw new Error('dump 输出不是合法 JSON'); }
+  }
+  const sid = $('pasteSid').value.trim() || base.session_id || '';
+  const jwt = $('pasteJwt').value.trim() || base.client_jwt || '';
+  const dev = $('pasteDevice').value.trim() || base.device_id || '';
+  if (!sid || !jwt) throw new Error('需要 session_id 和 client_jwt');
+  return {
+    uid: base.uid || '',
+    session_id: sid,
+    client_jwt: jwt,
+    device_id: dev,
+    org_ids: base.org_ids || [],
+  };
+}
+
+async function addAccount() {
+  const body = parsePaste();
+  const r = await api('/panel/api/accounts/add', { method: 'POST', body });
+  toast('已添加 ' + (r.email || r.uid) + (r.device_id ? '' : '（缺 device_id，创建会话会失败）'), r.device_id ? 'ok' : 'err');
+  $('pasteJson').value = '';
+  $('pasteSid').value = '';
+  $('pasteJwt').value = '';
+  $('pasteDevice').value = '';
+  await load();
+}
+
+async function importLocal() {
+  const body = { profile_dir: $('profileDir').value.trim() };
+  const r = await api('/panel/api/accounts/import', { method: 'POST', body });
+  toast('已导入 ' + (r.email || r.uid), 'ok');
+  await load();
+}
+
+// ---- email-code sign-in -----------------------------------------------------
+
+let loginID = '';
+
+async function loginWithPassword() {
+  const email = $('loginEmail').value.trim();
+  const password = $('loginPassword').value;
+  if (!email) throw new Error('请填邮箱');
+  if (!password) throw new Error('请填密码');
+  const r = await api('/panel/api/login/password', { method: 'POST', body: { email, password } });
+  $('loginPassword').value = '';
+  const warn = r.device_id ? '' : '（该账号没有 device_id，创建会话会失败，请改用本机导入）';
+  toast('已添加 ' + (r.email || r.uid) + warn, r.device_id ? 'ok' : 'err');
+  await load();
+}
+
+async function sendCode() {
+  const email = $('loginEmail').value.trim();
+  if (!email) throw new Error('请填邮箱');
+  const r = await api('/panel/api/login/start', { method: 'POST', body: { email } });
+  loginID = r.login_id;
+  $('codeRow').classList.remove('hidden');
+  $('codeHint').textContent = r.hint || '验证码已发送';
+  $('loginCode').focus();
+  toast(r.hint || '验证码已发送', 'ok');
+}
+
+async function verifyCode() {
+  const code = $('loginCode').value.trim();
+  if (!code) throw new Error('请填验证码');
+  const r = await api('/panel/api/login/verify', {
+    method: 'POST',
+    body: { login_id: loginID, code },
+  });
+  const warn = r.device_id ? '' : '（该账号没有 device_id，创建会话会失败，请改用本机导入）';
+  toast('已添加 ' + (r.email || r.uid) + warn, r.device_id ? 'ok' : 'err');
+  loginID = '';
+  $('loginCode').value = '';
+  $('codeRow').classList.add('hidden');
+  await load();
+}
+
+async function saveConfig() {
+  const lines = (s) => s.split('\n').map((x) => x.trim()).filter(Boolean);
+  const body = {
+    models: {
+      ads_only: $('adsOnly').checked,
+      allow: lines($('allowList').value),
+      hidden: lines($('hiddenList').value),
+    },
+  };
+  await api('/panel/api/config', { method: 'POST', body });
+  toast('已保存', 'ok');
+  await load();
+}
+
+// ---- boot -------------------------------------------------------------------
+
+function showGate() {
+  $('gate').classList.remove('hidden');
+  $('app').classList.add('hidden');
+  $('logoutBtn').classList.add('hidden');
+  $('keyInput').focus();
+}
+
+function showApp() {
+  $('gate').classList.add('hidden');
+  $('app').classList.remove('hidden');
+  $('logoutBtn').classList.remove('hidden');
+}
+
+async function boot() {
+  if (!key()) { showGate(); return; }
+  try {
+    await load();
+    showApp();
+  } catch (e) {
+    if (e.status === 401) {
+      localStorage.removeItem(KEY_STORE);
+      showGate();
+      toast('密钥无效', 'err');
+    } else {
+      showApp();
+      toast('加载失败：' + e.message, 'err');
+    }
+  }
+}
+
+$('keySubmit').onclick = async () => {
+  const v = $('keyInput').value.trim();
+  if (!v) return;
+  localStorage.setItem(KEY_STORE, v);
+  $('keyInput').value = '';
+  await boot();
+};
+$('keyInput').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('keySubmit').click(); });
+
+$('logoutBtn').onclick = () => { localStorage.removeItem(KEY_STORE); showGate(); };
+$('refreshBtn').onclick = async () => {
+  try { await load(); toast('已刷新', 'ok'); } catch (e) { toast(e.message, 'err'); }
+};
+$('addBtn').onclick = async () => {
+  $('addBtn').disabled = true;
+  try { await addAccount(); } catch (e) { toast(e.message, 'err'); } finally { $('addBtn').disabled = false; }
+};
+$('importBtn').onclick = async () => {
+  $('importBtn').disabled = true;
+  try { await importLocal(); } catch (e) { toast(e.message, 'err'); } finally { $('importBtn').disabled = false; }
+};
+$('saveCfg').onclick = async () => {
+  try { await saveConfig(); } catch (e) { toast(e.message, 'err'); }
+};
+$('pwdLoginBtn').onclick = async () => {
+  $('pwdLoginBtn').disabled = true;
+  try { await loginWithPassword(); } catch (e) { toast(e.message, 'err'); } finally { $('pwdLoginBtn').disabled = false; }
+};
+$('sendCodeBtn').onclick = async () => {
+  $('sendCodeBtn').disabled = true;
+  try { await sendCode(); } catch (e) { toast(e.message, 'err'); } finally { $('sendCodeBtn').disabled = false; }
+};
+$('verifyCodeBtn').onclick = async () => {
+  $('verifyCodeBtn').disabled = true;
+  try { await verifyCode(); } catch (e) { toast(e.message, 'err'); } finally { $('verifyCodeBtn').disabled = false; }
+};
+
+for (const tab of document.querySelectorAll('[role="tab"]')) {
+  tab.onclick = () => {
+    for (const t of document.querySelectorAll('[role="tab"]')) {
+      t.setAttribute('aria-selected', String(t === tab));
+    }
+    $('pane-login').classList.toggle('hidden', tab.dataset.tab !== 'login');
+    $('pane-paste').classList.toggle('hidden', tab.dataset.tab !== 'paste');
+    $('pane-import').classList.toggle('hidden', tab.dataset.tab !== 'import');
+  };
+}
+
+boot();

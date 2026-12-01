@@ -17,7 +17,10 @@ RULES: list[tuple[str, str]] = [
     ("capy-device", r"\bdevice_[A-Za-z0-9]{20,}\b"),
     ("capy-jam", r"\bjam_[0-9A-HJKMNP-TV-Z]{23,}\b"),
     ("capy-device-token", r"\bcapyd_[A-Za-z0-9]{20,}\b"),
-    ("email", r"[A-Za-z0-9._%+-]+@(?:outlook|gmail|qq|163|126)\.(?:com|cn)"),
+    # example.com/.org/.net are the reserved documentation domains: test
+    # fixtures and UI placeholders use them, so they are not a leak.
+    ("email", r"[A-Za-z0-9._%+-]+@(?!(?:example\.(?:com|org|net)|localhost)\b)"
+              r"[A-Za-z0-9.-]+\.(?:com|cn|net|org|io|dev|ai)\b"),
     # Public addresses only: loopback, RFC1918 and link-local are expected in
     # docs and script defaults (127.0.0.1 is everywhere) and are not a leak.
     ("public-ipv4", r"\b(?!10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)"

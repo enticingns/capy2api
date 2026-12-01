@@ -1,0 +1,553 @@
+// Package panel serves the operator UI: account management, pool status and
+// model policy, all behind the same bearer key as the OpenAI surface.
+//
+// It deliberately shares one credential with /v1/*: this gateway is a
+// single-operator tool, and a second password would be another thing to leak.
+package panel
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"embed"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"capy2api/internal/capyauth"
+	"capy2api/internal/config"
+	"capy2api/internal/pool"
+	"capy2api/internal/store"
+	"capy2api/internal/upstream"
+)
+
+//go:embed index.html app.js
+var assets embed.FS
+
+// Deps is everything the panel needs from the server.
+type Deps struct {
+	APIKey     string
+	Store      *store.Store
+	Pool       *pool.Pool
+	Auth       *capyauth.Manager
+	Client     *upstream.Client
+	Cfg        *config.Config
+	ConfigPath string
+	// SaveConfig persists cfg back to ConfigPath. Optional; nil disables the
+	// write endpoints.
+	SaveConfig func(*config.Config) error
+}
+
+// Panel handles /panel/*.
+type Panel struct {
+	d Deps
+	// logins holds in-flight email-code sign-ins. See login.go.
+	logins *loginStore
+}
+
+// New builds a Panel.
+func New(d Deps) *Panel { return &Panel{d: d, logins: newLoginStore()} }
+
+// Routes registers the panel on mux.
+func (p *Panel) Routes(mux *http.ServeMux) {
+	mux.HandleFunc("GET /panel/{$}", p.index)
+	mux.HandleFunc("GET /panel/app.js", p.appJS)
+
+	mux.HandleFunc("GET /panel/api/overview", p.guard(p.overview))
+	mux.HandleFunc("GET /panel/api/models", p.guard(p.models))
+	mux.HandleFunc("GET /panel/api/config", p.guard(p.getConfig))
+	mux.HandleFunc("POST /panel/api/config", p.guard(p.saveConfig))
+
+	mux.HandleFunc("POST /panel/api/accounts/import", p.guard(p.importAccount))
+	mux.HandleFunc("POST /panel/api/accounts/add", p.guard(p.addAccount))
+
+	// Email-code sign-in: a way to add an account that needs no Windows host.
+	mux.HandleFunc("POST /panel/api/login/password", p.guard(p.loginPassword))
+	mux.HandleFunc("POST /panel/api/login/start", p.guard(p.loginStart))
+	mux.HandleFunc("POST /panel/api/login/verify", p.guard(p.loginVerify))
+	mux.HandleFunc("POST /panel/api/accounts/{uid}/enable", p.guard(p.setEnabled(true)))
+	mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.guard(p.setEnabled(false)))
+	mux.HandleFunc("POST /panel/api/accounts/{uid}/test", p.guard(p.testAccount))
+	mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.guard(p.removeAccount))
+}
+
+// guard enforces the bearer key with a constant-time comparison.
+//
+// The digest step keeps the comparison length-independent, so a timing observer
+// learns nothing about the key from how far a mismatch got.
+func (p *Panel) guard(h http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if p.d.APIKey != "" {
+			got := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+			want := sha256.Sum256([]byte(p.d.APIKey))
+			have := sha256.Sum256([]byte(got))
+			if subtle.ConstantTimeCompare(want[:], have[:]) != 1 {
+				writeJSON(w, http.StatusUnauthorized, map[string]any{
+					"error": map[string]string{"code": "invalid_api_key", "message": "invalid api key"},
+				})
+				return
+			}
+		}
+		h(w, r)
+	}
+}
+
+func (p *Panel) index(w http.ResponseWriter, r *http.Request) {
+	if r.URL.Path != "/panel/" && r.URL.Path != "/panel" {
+		http.NotFound(w, r)
+		return
+	}
+	body, err := assets.ReadFile("index.html")
+	if err != nil {
+		http.Error(w, "ui missing", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	// The page is served publicly but carries no secrets; the key is typed in.
+	w.Header().Set("Content-Security-Policy",
+		"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; connect-src 'self'")
+	_, _ = w.Write(body)
+}
+
+func (p *Panel) appJS(w http.ResponseWriter, r *http.Request) {
+	body, err := assets.ReadFile("app.js")
+	if err != nil {
+		http.Error(w, "ui missing", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(body)
+}
+
+// ---- overview ---------------------------------------------------------------
+
+// accountView is one row of the account table.
+type accountView struct {
+	UID       string    `json:"uid"`
+	Email     string    `json:"email,omitempty"`
+	Name      string    `json:"name,omitempty"`
+	SessionID string    `json:"session_id"`
+	OrgIDs    []string  `json:"org_ids"`
+	DeviceID  string    `json:"device_id,omitempty"`
+	Enabled   bool      `json:"enabled"`
+	Healthy   bool      `json:"healthy"`
+	InFlight  int       `json:"in_flight"`
+	Fails     int       `json:"fails"`
+	LastError string    `json:"last_error,omitempty"`
+	LastUsed  time.Time `json:"last_used,omitempty"`
+	CreatedAt time.Time `json:"created_at"`
+	// Warnings are operator-actionable problems that do not block saving.
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
+	accts, err := p.d.Store.List()
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "list_failed", err.Error())
+		return
+	}
+	views := make([]accountView, 0, len(accts))
+	for _, a := range accts {
+		v := accountView{
+			UID: a.UID, Email: a.Email, Name: a.Name,
+			SessionID: a.SessionID, OrgIDs: a.OrgIDs, DeviceID: a.DeviceID,
+			Enabled: a.Enabled, CreatedAt: a.CreatedAt,
+		}
+		if len(a.OrgIDs) == 0 {
+			v.Warnings = append(v.Warnings, "no organization bound")
+		}
+		if a.DeviceID == "" {
+			v.Warnings = append(v.Warnings, "no device id: thread creation will fail")
+		}
+		if e := p.d.Pool.Get(a.UID); e != nil {
+			v.Healthy = e.Healthy()
+			v.InFlight = e.InFlight()
+			v.Fails = e.Fails()
+			v.LastError = e.LastError()
+			v.LastUsed = e.LastUsed()
+		}
+		views = append(views, v)
+	}
+
+	free, _ := p.freeModels(r.Context())
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"service": "capy2api",
+		"accounts": views,
+		"pool": map[string]any{
+			"loaded":   p.d.Pool.Count(),
+			"strategy": p.d.Cfg.Pool.Strategy,
+		},
+		"models": map[string]any{
+			"ads_only": p.d.Cfg.Models.AdsOnly,
+			"free":     free,
+		},
+		"auth_dir": p.d.Store.Dir(),
+	})
+}
+
+// freeModels returns the discovered free set for display; errors are not fatal.
+func (p *Panel) freeModels(ctx context.Context) ([]upstream.FreeModel, error) {
+	l, err := p.d.Pool.Acquire(ctx, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	defer l.Release()
+	acc := l.Acc
+	jwt, err := p.d.Auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
+	if err != nil {
+		return nil, err
+	}
+	return p.d.Client.ListFreeModels(ctx, jwt, acc.DefaultOrg())
+}
+
+func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
+	free, err := p.freeModels(r.Context())
+	if err != nil {
+		fail(w, http.StatusBadGateway, "discovery_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"free": free})
+}
+
+// ---- account mutations ------------------------------------------------------
+
+// addRequest accepts either a full credential or just what a profile dump gave.
+type addRequest struct {
+	UID       string   `json:"uid"`
+	SessionID string   `json:"session_id"`
+	ClientJWT string   `json:"client_jwt"`
+	OrgIDs    []string `json:"org_ids"`
+	DeviceID  string   `json:"device_id"`
+	Email     string   `json:"email"`
+	Name      string   `json:"name"`
+}
+
+func (p *Panel) addAccount(w http.ResponseWriter, r *http.Request) {
+	var req addRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		fail(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	req.SessionID = strings.TrimSpace(req.SessionID)
+	req.ClientJWT = strings.TrimSpace(req.ClientJWT)
+	if req.SessionID == "" || req.ClientJWT == "" {
+		fail(w, http.StatusBadRequest, "missing_fields", "session_id and client_jwt are required")
+		return
+	}
+	if !strings.HasPrefix(req.SessionID, "sess_") {
+		fail(w, http.StatusBadRequest, "bad_session_id", "session_id must start with sess_")
+		return
+	}
+	// A JWT is three dot-separated base64url segments; anything else is a paste
+	// error and would only surface later as a confusing 401.
+	if strings.Count(req.ClientJWT, ".") != 2 || !strings.HasPrefix(req.ClientJWT, "eyJ") {
+		fail(w, http.StatusBadRequest, "bad_client_jwt", "client_jwt does not look like a JWT")
+		return
+	}
+
+	acc, err := p.enrich(r.Context(), &store.Account{
+		UID:       req.UID,
+		SessionID: req.SessionID,
+		ClientJWT: req.ClientJWT,
+		OrgIDs:    req.OrgIDs,
+		DeviceID:  req.DeviceID,
+		Email:     req.Email,
+		Name:      req.Name,
+		Enabled:   true,
+	})
+	if err != nil {
+		fail(w, http.StatusBadGateway, "verify_failed", err.Error())
+		return
+	}
+	if err := p.d.Store.Save(acc); err != nil {
+		fail(w, http.StatusInternalServerError, "save_failed", err.Error())
+		return
+	}
+	if err := p.d.Pool.Sync(p.d.Store); err != nil {
+		fail(w, http.StatusInternalServerError, "reload_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "uid": acc.UID, "email": acc.Email,
+		"org_ids": acc.OrgIDs, "device_id": acc.DeviceID,
+	})
+}
+
+// importRequest names a profile directory; empty means the default location.
+type importRequest struct {
+	ProfileDir string `json:"profile_dir"`
+}
+
+func (p *Panel) importAccount(w http.ResponseWriter, r *http.Request) {
+	var req importRequest
+	_ = json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req)
+	cred, err := readProfile(req.ProfileDir)
+	if err != nil {
+		// Not an error condition on Linux hosts: the panel simply cannot see a
+		// desktop profile there, and the operator should paste instead.
+		fail(w, http.StatusBadRequest, "import_unavailable", err.Error())
+		return
+	}
+	acc, err := p.enrich(r.Context(), &store.Account{
+		UID:       cred.UID,
+		SessionID: cred.SessionID,
+		ClientJWT: cred.ClientJWT,
+		OrgIDs:    cred.OrgIDs,
+		DeviceID:  cred.DeviceID,
+		Enabled:   true,
+	})
+	if err != nil {
+		fail(w, http.StatusBadGateway, "verify_failed", err.Error())
+		return
+	}
+	if err := p.d.Store.Save(acc); err != nil {
+		fail(w, http.StatusInternalServerError, "save_failed", err.Error())
+		return
+	}
+	if err := p.d.Pool.Sync(p.d.Store); err != nil {
+		fail(w, http.StatusInternalServerError, "reload_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "uid": acc.UID, "email": acc.Email,
+		"org_ids": acc.OrgIDs, "device_id": acc.DeviceID,
+	})
+}
+
+// enrich validates the credential against the live API and fills in the
+// profile fields the caller could not know. A credential that fails here is
+// rejected rather than stored, so the panel never shows a dead account as fine.
+func (p *Panel) enrich(ctx context.Context, acc *store.Account) (*store.Account, error) {
+	jwt, err := p.d.Auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
+	if err != nil {
+		return nil, err
+	}
+	me, err := p.d.Client.GetMe(ctx, jwt)
+	if err != nil {
+		return nil, err
+	}
+	if me.ID == "" {
+		return nil, errors.New("upstream returned no user id")
+	}
+	// The session's real owner wins over anything the caller claimed.
+	acc.UID = me.ID
+	if me.Email != "" {
+		acc.Email = me.Email
+	}
+	if name := strings.TrimSpace(me.FirstName + " " + me.LastName); name != "" {
+		acc.Name = name
+	}
+	if orgs, err := p.d.Client.ListOrganizations(ctx, jwt); err == nil && len(orgs) > 0 {
+		acc.OrgIDs = acc.OrgIDs[:0]
+		for _, o := range orgs {
+			acc.OrgIDs = append(acc.OrgIDs, o.ID)
+		}
+	}
+	// A sign-in yields no device, but Capy needs one to start a thread. Pick the
+	// org's connected device so an account added from the panel is usable
+	// without also importing from the desktop. If the org has none, leave it
+	// blank and let the panel warn.
+	if acc.DeviceID == "" {
+		if devs, err := p.d.Client.ListDevices(ctx, jwt, acc.DefaultOrg()); err == nil {
+			acc.DeviceID = pickDevice(devs)
+		}
+	}
+	return acc, nil
+}
+
+// pickDevice chooses which enrolled device to bind threads to: a connected one
+// first, then the most recently seen, skipping revoked entries.
+func pickDevice(devs []upstream.Device) string {
+	var best *upstream.Device
+	for i := range devs {
+		d := &devs[i]
+		if d.ID == "" || d.RevokedAt != "" {
+			continue
+		}
+		if best == nil {
+			best = d
+			continue
+		}
+		if d.Connected && !best.Connected {
+			best = d
+			continue
+		}
+		if d.Connected == best.Connected && d.LastConnectedAt > best.LastConnectedAt {
+			best = d
+		}
+	}
+	if best == nil {
+		return ""
+	}
+	return best.ID
+}
+
+func (p *Panel) setEnabled(on bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		uid := r.PathValue("uid")
+		acc, err := p.d.Store.Get(uid)
+		if err != nil {
+			fail(w, http.StatusNotFound, "not_found", "no such account")
+			return
+		}
+		acc.Enabled = on
+		if err := p.d.Store.Save(acc); err != nil {
+			fail(w, http.StatusInternalServerError, "save_failed", err.Error())
+			return
+		}
+		if err := p.d.Pool.Sync(p.d.Store); err != nil {
+			fail(w, http.StatusInternalServerError, "reload_failed", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "enabled": on})
+	}
+}
+
+// testAccount re-runs the credential against the live API without changing
+// anything else, so an operator can distinguish "broken token" from "bad day
+// upstream".
+func (p *Panel) testAccount(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	acc, err := p.d.Store.Get(uid)
+	if err != nil {
+		fail(w, http.StatusNotFound, "not_found", "no such account")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second)
+	defer cancel()
+
+	started := time.Now()
+	jwt, err := p.d.Auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "stage": "token", "error": err.Error()})
+		return
+	}
+	me, err := p.d.Client.GetMe(ctx, jwt)
+	if err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "stage": "me", "error": err.Error()})
+		return
+	}
+	res := map[string]any{
+		"ok":      true,
+		"ms":      time.Since(started).Milliseconds(),
+		"email":   me.Email,
+		"user_id": me.ID,
+	}
+	// Backfill display fields that older imports never captured. A test that
+	// proves the account works should also leave the row readable.
+	if acc.Email != me.Email || (acc.Name == "" && me.FirstName != "") {
+		acc.Email = me.Email
+		if n := strings.TrimSpace(me.FirstName + " " + me.LastName); n != "" {
+			acc.Name = n
+		}
+		if err := p.d.Store.Save(acc); err == nil {
+			_ = p.d.Pool.Sync(p.d.Store)
+			res["backfilled"] = true
+		} else {
+			res["backfill_error"] = err.Error()
+		}
+	}
+	if orgs, err := p.d.Client.ListOrganizations(ctx, jwt); err == nil {
+		res["orgs"] = len(orgs)
+	}
+	if acc.DefaultOrg() != "" {
+		if free, err := p.d.Client.ListFreeModels(ctx, jwt, acc.DefaultOrg()); err == nil {
+			res["free_models"] = len(free)
+		} else {
+			res["free_models_error"] = err.Error()
+		}
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (p *Panel) removeAccount(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	if err := p.d.Store.Delete(uid); err != nil {
+		fail(w, http.StatusInternalServerError, "delete_failed", err.Error())
+		return
+	}
+	p.d.Pool.Remove(uid)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid})
+}
+
+// ---- config -----------------------------------------------------------------
+
+func (p *Panel) getConfig(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"models": map[string]any{
+			"ads_only":      p.d.Cfg.Models.AdsOnly,
+			"allow":         p.d.Cfg.Models.Allow,
+			"hidden":        p.d.Cfg.Models.Hidden,
+			"allow_unknown": p.d.Cfg.Models.AllowUnknown,
+		},
+		"pool": map[string]any{
+			"strategy":      p.d.Cfg.Pool.Strategy,
+			"max_in_flight": p.d.Cfg.Pool.MaxInFlight,
+		},
+		"writable": p.d.SaveConfig != nil,
+	})
+}
+
+type configPatch struct {
+	Models *struct {
+		AdsOnly      *bool     `json:"ads_only"`
+		Allow        *[]string `json:"allow"`
+		Hidden       *[]string `json:"hidden"`
+		AllowUnknown *bool     `json:"allow_unknown"`
+	} `json:"models"`
+}
+
+func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
+	if p.d.SaveConfig == nil {
+		fail(w, http.StatusNotImplemented, "read_only", "config path unknown; start with -config")
+		return
+	}
+	var patch configPatch
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&patch); err != nil {
+		fail(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	if m := patch.Models; m != nil {
+		if m.AdsOnly != nil {
+			p.d.Cfg.Models.AdsOnly = *m.AdsOnly
+		}
+		if m.Allow != nil {
+			p.d.Cfg.Models.Allow = *m.Allow
+		}
+		if m.Hidden != nil {
+			p.d.Cfg.Models.Hidden = *m.Hidden
+		}
+		if m.AllowUnknown != nil {
+			p.d.Cfg.Models.AllowUnknown = *m.AllowUnknown
+		}
+	}
+	if err := p.d.SaveConfig(p.d.Cfg); err != nil {
+		fail(w, http.StatusInternalServerError, "save_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// ---- helpers ----------------------------------------------------------------
+
+func writeJSON(w http.ResponseWriter, status int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, status int, code, msg string) {
+	writeJSON(w, status, map[string]any{
+		"error": map[string]string{"code": code, "message": msg},
+	})
+}
+
+// itoa keeps the import list tidy without pulling fmt into hot paths.
+var _ = strconv.Itoa

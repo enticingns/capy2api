@@ -14,6 +14,10 @@ capture/.proxy-state.json
 capture/_capy.out
 capture/_capy.err
 capture/*.log
+capture/_raw.out
+capture/_raw.err
+capture/*.flows
+capture/fullcap/
 capture/__pycache__/
 
 # ---- project-specific secret patterns ---------------------------------------
