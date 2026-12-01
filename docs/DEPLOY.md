@@ -77,6 +77,50 @@ ssh root@YOUR_HOST '
 
 时长字段支持人类可读字符串（`"300s"` / `"1500ms"`），也接受纳秒整数。
 
+## 套域名与 TLS
+
+网关只监听 HTTP。想在域名上跑 HTTPS 就前面放一层反向代理，Caddy 最省事：
+
+```
+api.example.com {
+	reverse_proxy 127.0.0.1:8791
+}
+```
+
+```bash
+caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
+systemctl reload caddy
+```
+
+Caddy 会自己申请 Let's Encrypt 证书并续期，日志里看到
+`certificate obtained successfully` 即可。
+
+三点注意：
+
+1. **改共享的 Caddyfile 前先备份**。如果这台机器还服务别的站点，
+   一个语法错误会让所有站点一起下线：
+   `cp -a /etc/caddy/Caddyfile /etc/caddy/Caddyfile.bak.$(date +%Y%m%d-%H%M%S)`
+2. 证书签发需要 80 端口能被外部访问到（HTTP-01）。走 Cloudflare 代理时
+   一般也能通过，但要确认 Cloudflare 没有拦截 `/.well-known/acme-challenge/`。
+3. **Cloudflare 的 Bot Fight Mode 会拦截部分客户端**。实测（Cloudflare 代理 +
+   默认安全设置）：
+
+   | 客户端 | 结果 |
+   |---|---|
+   | Python `urllib` 默认 UA | ❌ 403 `error code: 1010` |
+   | `OpenAI/Python 1.30.0` | ✅ 200 |
+   | `Go-http-client/1.1` | ✅ 200 |
+   | `curl/8.5.0` | ✅ 200 |
+   | `node-fetch` | ✅ 200 |
+   | 浏览器 UA | ✅ 200 |
+
+   主流 SDK 都能过，只有裸 `urllib` 不带 UA 时会被判成机器人。自己写脚本测试时
+   记得带 `User-Agent`，否则会误以为是网关的问题。
+
+无论是否套域名，**唯一的访问控制就是 `config.json` 里的 `api_key`**。暴露到公网前
+先确认它足够强（默认生成的就是 48 位十六进制随机串）。
+
+
 ## 换账号
 
 ```bash
