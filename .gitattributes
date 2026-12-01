@@ -1,0 +1,15 @@
+# Normalize line endings so the published tree is stable across platforms.
+* text=auto eol=lf
+
+# Windows scripts keep CRLF: PowerShell 5.1 and cmd are happier with it.
+*.ps1 text eol=crlf
+*.psm1 text eol=crlf
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Binary assets must never be line-ending converted.
+*.png binary
+*.jpg binary
+*.webp binary
+*.ico binary
+*.wasm binary

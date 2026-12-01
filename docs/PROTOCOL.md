@@ -1,0 +1,394 @@
+# Capy 私有 API 协议（逆向结果）
+
+全部结论来自 **Capy 桌面端 0.10.0 真机抓包与实测**（2026-12-01），不是推测。
+
+---
+
+## 1. 认证
+
+### 1.1 两级 token
+
+| token | 形态 | 来源 | 生命周期 |
+|---|---|---|---|
+| client JWT | RS256，518 字节，含 `id` + `rotating_token` | `%APPDATA%\Capy\session-credential.json`，DPAPI + AES-256-GCM 加密 | 长 |
+| session JWT | RS256，**782 字节**，含 `azp` | Clerk 换取 | 约 60 秒（`exp - iat`） |
+
+### 1.2 client JWT 的解密
+
+```
+Local State → os_crypt.encrypted_key → 去掉 "DPAPI" 前缀 → CryptUnprotectData → 32 字节 AES key
+session-credential.json → ciphertext → base64 → "v10" 后 12 字节 nonce，其余为 AES-256-GCM 密文
+明文 = client JWT 字符串（不是 JSON）
+```
+
+注意：`device-credentials.json` 的密文解出来是 `capyd_...` 形式的设备令牌（49 字符），不是 JWT。
+
+### 1.3 换 session JWT（最容易做错的一步）
+
+```http
+POST https://clerk.capy.ai/v1/client/sessions/{session_id}/tokens
+Cookie: __client=<client_jwt>
+Origin: capy://app
+Content-Type: application/json
+
+{}
+```
+
+→ `200 {"object":"token","jwt":"<782 字节>"}`
+
+**为什么必须这样**：业务 API 校验 `azp` claim。Clerk 只在 token 请求带 `Origin` 时写入 `azp`，
+而非 http scheme 的 Origin 与 `Authorization` 头互斥。四种组合的实测结果：
+
+| 组合 | 结果 |
+|---|---|
+| `Cookie: __client` + `Origin: capy://app` | ✅ 782 字节，`azp=capy://app` |
+| `Authorization: Bearer` + `Origin: capy://app` | ❌ 400 `origin_authorization_headers_conflict` |
+| `Authorization: Bearer`，无 Origin | ⚠️ 200 但只有 757 字节，**无 `azp`**，业务 API 一律 401 |
+| `Cookie: __client`，无 Origin | ⚠️ 同上，757 字节无 `azp` |
+
+后两行是最隐蔽的坑：**token 能拿到、格式完全正常、长度只差 25 字符，但业务 API 全 401**。
+
+---
+
+## 2. 业务 API
+
+Base：`https://api.capy.ai`
+**所有业务路径都带 `/app` 前缀。** 不带前缀一律 404 空 body——这正是最初误判「API 不可达」的原因。
+
+### 2.1 请求头族（每次都要带全）
+
+```http
+Authorization: Bearer <session_jwt>
+Origin: capy://app
+x-capy-client-surface: desktop
+x-capy-client-features: message-edit,visual,ads-models
+x-capy-client-timezone: Asia/Shanghai
+x-capy-client-id: <32 位 hex 客户端实例 id>
+traceparent: 00-<32hex trace>-<16hex span>-01
+b3: <32hex trace>-<16hex span>-1
+User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Capy/0.10.0 Chrome/156.0.8078.80 Electron/45.2.3 Safari/537.36
+Accept: */*
+```
+
+`traceparent` 与 `b3` 是同一组 id 的两种编码，每个请求新生成。
+
+### 2.2 已确认端点
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/app/me` | 用户资料 |
+| GET | `/app/models` | 模型目录，实测 63 个（**不含 ads 变体**） |
+| GET | `/app/orgs/{org}/models/routing` | **路由表，ads 变体在这里** |
+| GET | `/app/orgs/{org}/models/settings` | `{"outOfUsage":"free_model",...}` |
+| GET | `/app/orgs/{org}/models/connections` | 订阅 / BYOK 状态 |
+| GET | `/app/me/themes`、`/app/me/passkeys`、`/app/me/notifications` | |
+| GET | `/app/organizations` | |
+| GET | `/app/orgs/{org}`、`/app/orgs/{org}/members` | |
+| GET | `/app/orgs/{org}/jams?limit=N` | thread 列表（简版） |
+| POST | `/app/orgs/{org}/threads` | thread 列表（带 pages/folders 的完整版） |
+| POST | `/app/orgs/{org}/jams` | **建 thread + 发首条消息** |
+| POST | `/app/orgs/{org}/jams/{jam}/message` | **发消息** |
+| POST | `/app/orgs/{org}/jams/{jam}/interrupt` | 中断当前轮 |
+| POST | `/app/orgs/{org}/jams/{jam}/messages/{eventId}/cancel` | 取消排队消息 |
+| GET | `/app/orgs/{org}/jams/{jam}/events?limit=N` | **事件列表（轮询用这个）** |
+| GET | `/app/orgs/{org}/jams/{jam}/events/stream` | NDJSON 事件流（对新建 jam 会立刻 end，见 3.4） |
+| GET | `/app/orgs/{org}/jams/{jam}/events/outline` | 事件大纲，含问答对 |
+| GET | `/app/orgs/{org}/jams/{jam}/events/context-usage` | 上下文用量 |
+| GET | `/app/orgs/{org}/jams/{jam}` | thread 详情（`status` / `runStatus`） |
+| GET | `/app/orgs/{org}/jams/{jam}/machines`、`/usage` | |
+| GET | `/app/orgs/{org}/jams/{jam}/git/status`、`/git/turns` | |
+| GET | `/app/orgs/{org}/jams/{jam}/plugins`、`/pulls`、`/handoff`、`/local-pulls` | |
+| GET | `/app/orgs/{org}/jams/{jam}/paper/files`、`/operations`、`/service-previews` | |
+| GET | `/app/orgs/{org}/jams/{jam}/children/page`、`/ad` | |
+| GET | `/app/orgs/{org}/devices` | |
+| GET | `/app/orgs/{org}/projects`、`/service-users`、`/automations` | |
+| GET | `/app/orgs/{org}/billing`、`/billing/catalog`、`/billing/offer` | |
+| GET | `/app/orgs/{org}/issues/assigned-count`、`/issue-prefix` | |
+| GET | `/app/orgs/{org}/onboarding` | |
+| GET | `/app/orgs/{org}/integrations/{github,slack}/...` | |
+
+### 2.3 发消息
+
+```http
+POST /app/orgs/{org}/jams/{jam}/message
+Content-Type: application/json
+
+{
+  "text": "用户输入",
+  "mentions": [],
+  "model": null,
+  "delivery": "interrupt",
+  "files": null,
+  "clientKey": "<随机 UUID v4>",
+  "editOf": null,
+  "switchTo": null,
+  "retryOf": null
+}
+```
+
+真实客户端发**全字段带显式 null**，而不是省略字段——照抄这一点，别自己精简。
+`model: null` 表示「用 thread 当前模型」；传 `{"modelId":"..."}` 则本条消息覆盖模型。
+
+`delivery` 取值：`queue`（排队）/ `steer`（引导，不打断）/ `interrupt`（打断当前轮）。
+
+响应：`200 {"id":"<eventId>","deduped":false}`
+
+### 2.4 建 thread
+
+```http
+POST /app/orgs/{org}/jams
+Content-Type: application/json
+
+{
+  "jamId": "jam_<26 位 ULID>",
+  "requestId": "<26 位 ULID>",
+  "title": null,
+  "message": "首条用户输入",
+  "model": { "modelId": "...", "reasoningMode": null, "modes": null },
+  "mentions": null,
+  "files": null,
+  "clientKey": "<UUID v4>",
+  "machineSize": null,
+  "device": {
+    "deviceId": "device_...",
+    "workspace": { "kind": "worktree" }
+  },
+  "branches": null,
+  "environmentVariables": null,
+  "slackChannelId": null,
+  "promptVariant": null,
+  "personal": null,
+  "memberIds": null
+}
+```
+
+两个要点，错了就建不出能跑的线程：
+
+1. **`jamId` 由客户端生成**（26 位 Crockford base32 ULID），不是服务端分配。
+   `requestId` 同样是 ULID，作为幂等键。
+2. **`device` 必须给**。不给的话线程没有执行机器，agent 跑不起来。
+   `deviceId` 来自 `%APPDATA%\Capy\device-ids.json`（org → device_xxx）。
+   `workspace.kind` 用 `"worktree"`，与桌面端一致。
+
+`title` 传 null，服务端会用首条消息生成标题。
+
+---
+
+## 3. 事件
+
+### 3.1 事件流是 NDJSON，不是 SSE
+
+`GET /app/orgs/{org}/jams/{jam}/events/stream` 返回 `application/x-ndjson`，每行一个 JSON：
+
+```json
+{"kind":"page","serverNow":"2026-12-01T08:48:15.606Z"}
+{"kind":"event","item":{"id":"01M8...","jamId":"jam_...","kind":"message","state":"...","payload":{...}}}
+{"kind":"end","cursor":"...","avatarUrls":[...]}
+```
+
+### 3.2 事件类型
+
+| kind | 说明 |
+|---|---|
+| `message` | 用户消息。`payload.actor.type == "user"`，`state` 为 `failed`/`answered` |
+| `assistant` | agent 输出，见 3.3 |
+| `tool_result` | 工具返回。`actor.type == "system"`，`payload.assistantEventId` 指回发起它的 assistant 事件 |
+| `error` | 错误。`payload.code` / `payload.message`，如 `region_unsupported` |
+| `control` | 控制指令。`payload.command.type == "stop"` 表示用户中断 |
+| `rule` | 规则触发 |
+| `notification` | 通知（见 3.5：会插在两次 assistant 之间） |
+
+### 3.3 助手输出：**答案是工具调用，不是文本块**
+
+助手事件 `kind: "assistant"` 的 `payload.blocks[]` 是分块数组：
+
+```json
+{
+  "actor": {"type": "agent", "jamId": "jam_..."},
+  "blocks": [
+    {"id":"reasoning-0","type":"thinking","text":"模型的思考过程","presentation":"displayed"},
+    {"id":"b1","type":"tool_use","toolCallId":"...","toolName":"bash",
+     "args":{"command":"ls","description":"list files"}},
+    {"id":"b2","type":"tool_use","toolCallId":"...","toolName":"message_user",
+     "args":{"state":"final","text":"<真正的回答>"}}
+  ],
+  "stopReason": "tool_use",
+  "model": {"modelId":"deepseek/deepseek-v4.1-flash-ads",
+            "providerModelId":"@cf/deepseek-ai/deepseek-v4.1-flash-1017",
+            "reasoningMode":"high"},
+  "route": {"source":"capy","providerId":"gravity"},
+  "usage": {"inputTokens":61439,"outputTokens":245,"cacheReadTokens":60928,
+            "reasoningTokens":25}
+}
+```
+
+**取回答的正确方式：**
+
+| block type | toolName | 含义 | 是否要转发 |
+|---|---|---|---|
+| `thinking` | — | 模型思考 | 否（可作 `reasoning_content`） |
+| `tool_use` | `message_user` | **对用户说话** | **是，`args.text`** |
+| `tool_use` | `bash` / `read` / … | 工具调用 | 否 |
+| `text` | — | 文本块 | 见 3.5，需去重 |
+
+`message_user.args.state` 取值（均已实测）：
+
+| state | 含义 | 是否终止本轮 |
+|---|---|---|
+| `final` | 正常交答案 | 是 |
+| `needs_you` | agent 反问用户、等回复 | **是**（`args.ask` 是问题） |
+| `progress` | 中途进度播报 | 否 |
+
+**完成判定不能用 `stopReason`**：deepseek 所有轮次都是 `stopReason: "tool_use"`，
+包括交付答案那一轮。可靠信号是 `message_user` 且 `state ∈ {final, needs_you}`。
+
+### 3.4 读事件：用轮询，不要用流
+
+这是踩过的坑。`/events/stream` 对**新建的 jam** 会立刻发
+`{"kind":"page"}` `{"kind":"end"}`——它先回放历史（空）、然后结束。
+把 `end` 当成「本轮结束」会让网关在 agent 还没启动时就返回空答案
+（实测 4 秒返回空内容）。
+
+正确做法：**轮询 `GET /events?limit=N`**，用事件 `id` 去重，直到：
+
+1. 出现 `message_user` 且 `state ∈ {final, needs_you}` → 完成
+2. jam `status` 变成 `idle` 且期间见过 agent 事件 → 完成
+3. jam `status` 变成 `failed` → 报错
+4. 自己设的 deadline 到 → 超时
+
+`GET /jams/{jam}` 返回的 `status` / `runStatus` 实测取值：`idle` / `working` / `failed`。
+注意：jam 创建后初始状态就是 `idle`，所以「idle」只有在**已经见过 agent 事件**后才能当成完成。
+
+### 3.5 关键坑：同一答案会以两个事件发两遍
+
+`zai/glm-5.3-flash-ads` 和 `particle/particle-1` 会先发 `type:"text"` 块
+（`stopReason: "end_turn"`），随后通过 `message_user` **重发**同一答案，
+两者是**独立事件**：
+
+```
+assistant A  stop=end_turn  [text]         "……"   ← 第一份
+notification
+assistant B  stop=tool_use  [message_user] "……"   ← 第二份（官方交付）
+```
+
+只在单个 payload 内去重不够，必须在**会话层面**去重：
+缓冲 `text` 块，一旦本轮出现 `message_user` 就丢弃缓冲、只发 `message_user`；
+若整轮都没出现 `message_user`，才把缓冲的 `text` 块作为兜底发出。
+
+---
+
+## 4. 免费模型识别（本项目的核心）
+
+这个网关只反代 **免费** 模型，免费分两档，判定来源不同，**必须两个源合并**。
+
+### 4.1 判据（客户端原文）
+
+renderer `index-BSCfgbnX.js`：
+
+```js
+function yPn(e){ return e.kind === `credits`
+                    && e.entry.pricing?.input === 0
+                    && e.entry.pricing?.output === 0 }
+function vPn(e){ ... ads: e.routes[0].entry.ads === true,
+                     note: ads ? `Free, supported by ads` : `Free on Capy` }
+```
+
+| 档位 | 判据 | 出现在哪个接口 |
+|---|---|---|
+| Capy 免费 | `pricing.input == 0 && pricing.output == 0` | `GET /app/models` |
+| 广告支持免费 | `entry.ads == true`（id 以 `-ads` 结尾） | `GET /app/orgs/{org}/models/routing` |
+
+### 4.2 两个源都不能省
+
+- `GET /app/models` 的 63 个模型里，**只有一个** pricing 是 0/0
+  （`particle/particle-1`），且它的 `ads` 是 `null` 而不是 `true`。
+  只按 `-ads` 后缀判断会漏掉它。
+- `-ads` 变体**完全不在** `/app/models` 里（63 个 id 中不含 "ads" 子串），
+  只出现在 routing 的 `credentials[].ticks[].models[]` 里。
+  只按 pricing 判断会漏掉它们。
+
+合并后本账号结果正好 3 个：
+
+```
+particle/particle-1                 Free on Capy
+deepseek/deepseek-v4.1-flash-ads    Free, supported by ads
+zai/glm-5.3-flash-ads               Free, supported by ads
+```
+
+### 4.3 坑：`pricing` 可能是 `null`
+
+`openai/gpt-6-cyber`、`openai/gpt-5.6-cyber` 等模型的 `pricing` 是 **`null`**：
+
+```json
+{"id":"openai/gpt-6-cyber", "pricing": null, ...}
+```
+
+Go 里若把 `Pricing` 声明成值类型，`null` 会解成零值 `{0,0,0}`，
+和「真的免费」无法区分，导致这些付费模型被误判为免费。
+**必须用指针并显式判空**（`m.Pricing != nil`）。客户端的 `pricing?.input === 0`
+天然规避了这一点。
+
+实测对比：修复前网关返回 5 个「免费」模型（多出两个 cyber），修复后正好 3 个。
+
+---
+
+## 5. 三模型行为差异（实测）
+
+| | deepseek-v4.1-flash-ads | glm-5.3-flash-ads | particle-1 |
+|---|---|---|---|
+| `stopReason` | 始终 `tool_use` | 出现 `end_turn` | 出现 `end_turn` |
+| 是否发 `type:"text"` 块 | 从不 | 先发，再用 `message_user` 重发 | 先发，再用 `message_user` 重发 |
+| 单次问答耗时 | ~9.6s | ~11.3s | ~11.5s |
+| 去重是否必需 | 否 | **是** | **是** |
+
+---
+
+## 6. 已知上游限制
+
+- `deepseek/deepseek-v4.1-flash-ads`（广告支持的免费版）**仅限美/加/英/澳/新/爱六国**，
+  在中国区调用会立刻失败，通知原文：
+  > The free version of this model, supported by ads, is available only in these countries:
+  > United States, Canada, United Kingdom, Australia, New Zealand, and Ireland.
+  > Pick the paid version of the same model, or pick another model.
+- 该失败会写进 `GET /app/me/notifications`（`kind: "error"`），
+  jam 的 `status` / `runStatus` 变成 `failed`，事件流里出现
+  `{"kind":"error","payload":{"code":"region_unsupported",...}}`。
+
+---
+
+## 7. 已验证的端到端链路
+
+2026-12-01 用网关实跑通过，三个免费模型全部 200：
+
+| 模型 | 耗时 | 返回 |
+|---|---|---|
+| `deepseek/deepseek-v4.1-flash-ads` | 9.6s | 118 字符 |
+| `zai/glm-5.3-flash-ads` | 11.3s | 39 字符 |
+| `particle/particle-1` | 11.5s | 40 字符 |
+
+流式同样通过：`role` 帧 → 内容帧 → `[DONE]`。UTF-8 往返无损。
+
+轮询生命周期（网关日志实录）：
+
+```
+poll#1 events=1 new=1 status="idle"     sawAssistant=false
+poll#2 events=1 new=0 status="idle"     sawAssistant=false
+poll#3 events=2 new=1 status="working"  sawAssistant=false
+poll#4 events=2 new=0 status="working"  sawAssistant=false
+done after 5 polls (message_user states=[final])
+```
+
+---
+
+## 8. 尚未验证
+
+- **工具调用透传**：OpenAI 的 `tools` / `tool_calls` 与 Capy 的 agent 工具
+  不是一回事，网关目前忽略客户端的 `tools` 参数。
+- **多模态输入**：`files` 的 presign 上传流程未验证。
+- **增量粒度**：轮询是**按事件**推进，不是按 token。一次 `message_user`
+  给整段文本。要逐字流式只能靠中间 `progress` 消息近似。
+- **`reasoningMode`**：`low` / `medium` / `high` / `max` 按模型不同，
+  可选值全集未逐一验证。
+- **多组织切换**：当前账号只有一个 org。
+- **其他账号的免费集合**：免费模型集合是按账号/地区下发的，
+  换账号后需要重新发现，未验证跨账号差异。
