@@ -16,11 +16,13 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"capy2api/internal/capyauth"
 	"capy2api/internal/config"
 	"capy2api/internal/pool"
+	"capy2api/internal/publicapi"
 	"capy2api/internal/store"
 	"capy2api/internal/upstream"
 )
@@ -59,6 +61,7 @@ func (p *Panel) Routes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /panel/api/overview", p.guard(p.overview))
 	mux.HandleFunc("GET /panel/api/models", p.guard(p.models))
+	mux.HandleFunc("GET /panel/api/usage", p.guard(p.usage))
 	mux.HandleFunc("GET /panel/api/config", p.guard(p.getConfig))
 	mux.HandleFunc("POST /panel/api/config", p.guard(p.saveConfig))
 
@@ -218,6 +221,63 @@ func (p *Panel) models(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"free": free})
+}
+
+// usageRow is one account's billed totals.
+type usageRow struct {
+	UID      string              `json:"uid"`
+	Email    string              `json:"email,omitempty"`
+	HasKey   bool                `json:"has_api_key"`
+	Usage    *publicapi.Usage    `json:"usage,omitempty"`
+	Balance  *publicapi.Balance  `json:"balance,omitempty"`
+	Error    string              `json:"error,omitempty"`
+}
+
+// usage reports billed totals and remaining credit per account.
+//
+// Each account is its own org API key, so this is one pair of calls per
+// account. They run concurrently with a small cap: enough that a handful of
+// accounts does not take N round trips, not so many that Capy sees a burst.
+// Accounts without a key are reported with has_api_key=false rather than an
+// error, because polling-only accounts simply have no usage to show.
+func (p *Panel) usage(w http.ResponseWriter, r *http.Request) {
+	accts, err := p.d.Store.List()
+	if err != nil {
+		fail(w, http.StatusInternalServerError, "list_failed", err.Error())
+		return
+	}
+	rows := make([]*usageRow, len(accts))
+	sem := make(chan struct{}, 4)
+	var wg sync.WaitGroup
+
+	for i, a := range accts {
+		rows[i] = &usageRow{UID: a.UID, Email: a.Email, HasKey: a.APIKey != ""}
+		if a.APIKey == "" {
+			continue
+		}
+		wg.Add(1)
+		go func(row *usageRow, key string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+
+			ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+			defer cancel()
+			cli := publicapi.New(p.d.Cfg, key)
+
+			// Keep whichever call succeeded: usage and balance come from
+			// different tables, and one being unavailable should not blank both.
+			u, uerr := cli.GetUsage(ctx)
+			b, berr := cli.GetBalance(ctx)
+			row.Usage, row.Balance = u, b
+			if uerr != nil && berr != nil {
+				row.Error = uerr.Error()
+			}
+		}(rows[i], a.APIKey)
+	}
+	wg.Wait()
+
+	writeJSON(w, http.StatusOK, map[string]any{"accounts": rows})
 }
 
 // ---- account mutations ------------------------------------------------------

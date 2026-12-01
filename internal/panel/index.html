@@ -212,6 +212,20 @@
   </section>
 
   <section>
+    <h2>用量
+      <button id="usageBtn" style="float:right;font-size:12px;padding:3px 10px">刷新用量</button>
+    </h2>
+    <table>
+      <thead>
+        <tr><th>账号</th><th>今日费用</th><th>Token</th><th>余额</th></tr>
+      </thead>
+      <tbody id="usageBody">
+        <tr><td colspan="4" class="muted">点「刷新用量」拉取（每个账号两次请求，故不自动加载）</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
     <h2>免费模型</h2>
     <div class="pad" id="modelList"><span class="muted">加载中…</span></div>
   </section>

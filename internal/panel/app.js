@@ -202,6 +202,90 @@ function renderModels(free) {
   }
 }
 
+// ---- usage ------------------------------------------------------------------
+
+function money(v) {
+  if (v === null || v === undefined) return '—';
+  return '$' + Number(v).toFixed(2);
+}
+
+function tokens(v) {
+  if (v === null || v === undefined) return '—';
+  const n = Number(v);
+  if (n >= 1e6) return (n / 1e6).toFixed(2) + 'M';
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + 'k';
+  return String(n);
+}
+
+function renderUsage(rows) {
+  const body = $('usageBody');
+  body.replaceChildren();
+  if (!rows || !rows.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 4;
+    td.append(text('没有账号', 'muted'));
+    tr.append(td);
+    body.append(tr);
+    return;
+  }
+  for (const r of rows) {
+    const tr = document.createElement('tr');
+    cell(tr, text(r.email || r.uid, 'mono'));
+
+    if (!r.has_api_key) {
+      const td = document.createElement('td');
+      td.colSpan = 3;
+      td.append(text('无 API key，走轮询，无用量数据', 'muted'));
+      tr.append(td);
+      body.append(tr);
+      continue;
+    }
+    if (r.error) {
+      const td = document.createElement('td');
+      td.colSpan = 3;
+      td.append(text(r.error, 'muted'));
+      tr.append(td);
+      body.append(tr);
+      continue;
+    }
+
+    const tot = (r.usage && r.usage.totals) || {};
+    cell(tr, text(money(tot.totalDollars)));
+    const tk = (r.usage && r.usage.tokens) || {};
+    cell(tr, text(tokens(tk.inputTokens) + ' / ' + tokens(tk.outputTokens), 'muted'));
+
+    const bal = r.balance || {};
+    // remainingDollars null with unlimited false is Capy's way of saying the
+    // org has no spendable balance (a free plan), not that the value is unknown.
+    if (bal.unlimited) {
+      cell(tr, pill('不限', 'ok'));
+    } else if (bal.remainingDollars === null || bal.remainingDollars === undefined) {
+      cell(tr, text('无余额（免费额度）', 'muted'));
+    } else {
+      cell(tr, text(money(bal.remainingDollars)));
+    }
+
+    body.append(tr);
+  }
+}
+
+async function loadUsage() {
+  const body = $('usageBody');
+  body.replaceChildren();
+  const tr = document.createElement('tr');
+  const td = document.createElement('td');
+  td.colSpan = 4;
+  td.append(text('拉取中…', 'muted'));
+  tr.append(td);
+  body.append(tr);
+
+  const r = await api('/panel/api/usage');
+  renderUsage(r.accounts || []);
+  const failed = (r.accounts || []).filter((x) => x.error).length;
+  toast(failed ? '用量已刷新，' + failed + ' 个账号失败' : '用量已刷新', failed ? 'err' : 'ok');
+}
+
 // ---- actions ----------------------------------------------------------------
 
 async function load() {
@@ -409,6 +493,10 @@ $('refreshBtn').onclick = async () => {
 $('testAllBtn').onclick = async () => {
   $('testAllBtn').disabled = true;
   try { await testAll(); } catch (e) { toast(e.message, 'err'); } finally { $('testAllBtn').disabled = false; }
+};
+$('usageBtn').onclick = async () => {
+  $('usageBtn').disabled = true;
+  try { await loadUsage(); } catch (e) { toast(e.message, 'err'); } finally { $('usageBtn').disabled = false; }
 };
 $('addBtn').onclick = async () => {
   $('addBtn').disabled = true;
