@@ -355,6 +355,29 @@ func (e *Entry) NoteResult(err error) {
 	}
 }
 
+// offlineBreak is how long an account whose device is offline stays out of
+// rotation.
+//
+// Offline is a persistent state, not a transient fault: it means nothing is
+// connected to that device's tunnel, and it stays that way until someone starts
+// the desktop app or the gateway's own tunnel reconnects. The generic breaker
+// waits for three consecutive failures and then retries every minute forever,
+// so with one offline account every request had a chance of spending a doomed
+// attempt on it. Long enough to stop that, short enough to recover on its own.
+const offlineBreak = 3 * time.Minute
+
+// NoteOffline takes the account out of rotation because its device has no
+// client attached. Capy refuses to create a thread in that state.
+func (e *Entry) NoteOffline() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.fails++
+	e.lastErr = "device is offline"
+	if until := time.Now().Add(offlineBreak); until.After(e.breakUntil) {
+		e.breakUntil = until
+	}
+}
+
 // Disable marks an account out of rotation (terminal until revived).
 func (e *Entry) Disable() {
 	e.mu.Lock()

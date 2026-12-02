@@ -75,6 +75,10 @@ type Event struct {
 	Account   string    `json:"account,omitempty"`
 	Model     string    `json:"model,omitempty"`
 	Stream    bool      `json:"stream,omitempty"`
+	// HadTools records that the caller asked for tool calling, which this
+	// gateway cannot proxy. It explains slow turns and empty answers without
+	// needing the request body, which is never stored.
+	HadTools bool `json:"had_tools,omitempty"`
 
 	Status     int    `json:"status"`
 	OK         bool   `json:"ok"`

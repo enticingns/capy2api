@@ -136,3 +136,21 @@ func TestTextContentShapes(t *testing.T) {
 		t.Errorf("parts shape = %q, want ab", got)
 	}
 }
+
+// Tools are detected only to be reported; the gateway cannot proxy them.
+func TestHasTools(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want bool
+	}{
+		{"", false},
+		{"null", false},
+		{"[]", false},
+		{`[{"type":"function","function":{"name":"bash"}}]`, true},
+	}
+	for _, c := range cases {
+		if got := hasTools(json.RawMessage(c.raw)); got != c.want {
+			t.Errorf("hasTools(%s) = %v, want %v", c.raw, got, c.want)
+		}
+	}
+}

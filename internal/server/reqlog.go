@@ -25,6 +25,7 @@ type trace struct {
 
 	model     string
 	stream    bool
+	hadTools  bool
 	account   string
 	attempts  int
 	errorCode string
@@ -39,6 +40,12 @@ func (t *trace) setModel(model string, stream bool) {
 func (t *trace) setAccount(uid string, attempts int) {
 	t.mu.Lock()
 	t.account, t.attempts = uid, attempts
+	t.mu.Unlock()
+}
+
+func (t *trace) setHadTools(v bool) {
+	t.mu.Lock()
+	t.hadTools = v
 	t.mu.Unlock()
 }
 
@@ -131,6 +138,7 @@ func (s *Server) recordChatRequest(next http.HandlerFunc) http.HandlerFunc {
 				Account:    reqlog.MaskAccount(t.account),
 				Model:      t.model,
 				Stream:     t.stream,
+				HadTools:   t.hadTools,
 				Status:     sw.status,
 				Outcome:    outcomeFor(sw.status, t.errorCode),
 				DurationMs: dur.Milliseconds(),

@@ -21,6 +21,13 @@ type chatRequest struct {
 	Model    string        `json:"model"`
 	Messages []chatMessage `json:"messages"`
 	Stream   bool          `json:"stream"`
+	// Tools is parsed only to detect that the client expects tool calls.
+	//
+	// This gateway cannot proxy them: Capy's agent runs its own tools on the
+	// device and returns prose, so an OpenAI tool_call never comes back. Their
+	// presence is worth recording because it is the usual reason a turn is slow
+	// or ends with no text at all.
+	Tools json.RawMessage `json:"tools"`
 	// User optionally carries a session key for stickiness. When absent the
 	// gateway falls back to a hash of the first user message so a retried
 	// conversation reuses the same thread.
@@ -224,6 +231,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	}
 	if tr != nil {
 		tr.setModel(model, req.Stream)
+		tr.setHadTools(hasTools(req.Tools))
+	}
+	if hasTools(req.Tools) {
+		// Worth a line in the log: the caller is asking for something this
+		// gateway cannot return, and that explains both latency and empty turns.
+		log.Printf("chat: request carries tools; this gateway returns text only and does not proxy tool calls")
 	}
 	if !s.modelAllowed(r.Context(), model) {
 		if tr != nil {
@@ -255,6 +268,12 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.blockingChat(w, r, &req, model, key)
+}
+
+// hasTools reports whether the request asked for tool calling.
+func hasTools(raw json.RawMessage) bool {
+	s := strings.TrimSpace(string(raw))
+	return s != "" && s != "null" && s != "[]"
 }
 
 // promptKey derives a stable stickiness key from the earliest user message, so
@@ -532,6 +551,12 @@ func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID string, emit
 	return nil
 }
 
+// isDeviceOffline reports whether the failure is Capy refusing to create a
+// thread because nothing is connected to that device's tunnel.
+func isDeviceOffline(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "device is offline")
+}
+
 // retryableUpstream reports whether a failed attempt is worth repeating on a
 // different account.
 //
@@ -590,6 +615,12 @@ func (s *Server) runWithRotation(ctx context.Context, key string, req *chatReque
 			return emit(text)
 		})
 		l.NoteResult(err)
+		// An offline device is a persistent condition, so mark it as such
+		// rather than letting the generic three-strikes breaker discover it one
+		// doomed attempt at a time.
+		if err != nil && isDeviceOffline(err) {
+			l.NoteOffline()
+		}
 		l.Release()
 
 		if err == nil {

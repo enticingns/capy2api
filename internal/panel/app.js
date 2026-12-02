@@ -356,7 +356,12 @@ function renderRecent(events) {
     const tr = document.createElement('tr');
     cell(tr, text(hhmmss(e.time), 'muted'));
     cell(tr, pill(e.ok ? '成功' : (e.outcome || '失败'), e.ok ? 'ok' : 'bad'));
-    cell(tr, mono(e.model || '—'));
+    const modelCell = document.createElement('span');
+    modelCell.append(mono(e.model || '—'));
+    // A request that carried tools cannot be served as tool calls by this
+    // gateway; flagging it explains slow turns and empty answers.
+    if (e.had_tools) modelCell.append(document.createTextNode(' '), pill('tools', 'warn'));
+    cell(tr, modelCell);
     cell(tr, mono(e.account || '—'));
     cell(tr, text(ms(e.duration_ms), 'num'));
     cell(tr, text(e.ttfb_ms ? ms(e.ttfb_ms) : '—', 'num'));
