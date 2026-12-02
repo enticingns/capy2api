@@ -54,7 +54,11 @@ RULES: list[tuple[str, str, str]] = [
     ("email", r"\b[A-Za-z0-9._%+-]+@(?!(?:example\.(?:com|org|net)|localhost)\b)"
               r"[A-Za-z0-9.-]+\.(?:com|net|org|cn|io|dev|ai)\b",
      "an email address"),
-    ("public-ipv4", r"\b(?!10\.|127\.|0\.|169\.254\.|192\.168\.)"
+    # Private ranges, plus the three RFC 5737 blocks reserved for documentation
+    # (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24). A documentation address
+    # cannot be a real host, so flagging it would only push test fixtures toward
+    # using real addresses, which is the opposite of what this rule wants.
+    ("public-ipv4", r"\b(?!10\.|127\.|0\.|169\.254\.|192\.168\.|192\.0\.2\.|198\.51\.100\.|203\.0\.113\.)"
                     r"(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
                     r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b",
      "a public IPv4 address"),

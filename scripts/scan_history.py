@@ -8,26 +8,16 @@ import re
 import subprocess
 import sys
 
-RULES: list[tuple[str, str]] = [
-    ("jwt", r"eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\."),
-    ("api-key", r"\bsk-[A-Za-z0-9-]{24,}\b"),
-    ("capy-session", r"\bsess_[A-Za-z0-9]{20,}\b"),
-    ("capy-user", r"\buser_[A-Za-z0-9]{20,}\b"),
-    ("capy-org", r"\borg_[A-Za-z0-9]{20,}\b"),
-    ("capy-device", r"\bdevice_[A-Za-z0-9]{20,}\b"),
-    ("capy-jam", r"\bjam_[0-9A-HJKMNP-TV-Z]{23,}\b"),
-    ("capy-device-token", r"\bcapyd_[A-Za-z0-9]{20,}\b"),
-    # example.com/.org/.net are the reserved documentation domains: test
-    # fixtures and UI placeholders use them, so they are not a leak.
-    ("email", r"[A-Za-z0-9._%+-]+@(?!(?:example\.(?:com|org|net)|localhost)\b)"
-              r"[A-Za-z0-9.-]+\.(?:com|cn|net|org|io|dev|ai)\b"),
-    # Public addresses only: loopback, RFC1918 and link-local are expected in
-    # docs and script defaults (127.0.0.1 is everywhere) and are not a leak.
-    ("public-ipv4", r"\b(?!10\.|127\.|0\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)"
-                    r"(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
-                    r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b"),
-    ("windows-profile", r"[A-Za-z]:\\+Users\\+[^\\\s\"']+"),
-]
+# One rule set, shared with the working-tree scanner.
+#
+# This file used to carry its own copy, and the copies drifted: a documentation
+# address range was exempted in one and not the other, so the same tree passed
+# one check and failed the other. Importing removes that failure mode.
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from privacy_scan import RULES as _SHARED_RULES  # noqa: E402
+
+# Drop the human-readable description; this scanner only reports the rule name.
+RULES: list[tuple[str, str]] = [(name, pattern) for name, pattern, *_ in _SHARED_RULES]
 
 # Project-specific values (this deployment's SSH password, a particular
 # machine's client id) must never be written here: this file is committed, so a
