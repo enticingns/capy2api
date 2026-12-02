@@ -19,6 +19,8 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 - **`/panel/` 管理面板** —— 账号增删启停、健康探测、模型策略，同一个 API key 鉴权
 - **面板内直接登录加号** —— 邮箱 + 密码，不需要桌面端、不需要 Windows
 - **原生 SSE** —— 走 Capy 官方公开 API（`/api/v1`）读流，轮次结束信号精确
+- **面板日志** —— 运行日志（按对话/隧道/系统分通道）+ 请求指标 + 可选的 JSONL 归档
+- **设备隧道** —— 服务器自己当在线 Capy 设备，不依赖桌面端
 - 多账号轮转：加权随机 / 轮询 / 顺序耗尽，带冷却、熔断、连败降权
 - 会话粘性：同一对话复用同一个 Capy thread
 - **只反代免费模型**：付费模型一律 403，不会打到上游
@@ -108,6 +110,33 @@ curl http://127.0.0.1:8791/v1/chat/completions \
 
 细节见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) 第 4 节。
 
+## 日志
+
+面板里有三块：
+
+| 位置 | 内容 | 来源 |
+|---|---|---|
+| 运行日志 | 最近 1000 行，按「对话 / 隧道 / 系统」分通道筛选 | 内存环形缓冲，始终开启 |
+| 运行指标 | 完成数、成功率、平均耗时、进行中，以及最近 100 条请求 | 内存，始终开启 |
+| 请求归档 | 按结果/模型/账号/IP 查询历史请求 | 磁盘 JSONL，**默认关闭** |
+
+归档打开方式：
+
+```jsonc
+"log": {
+  "archive": true,      // 写 <data_dir>/logs/requests-YYYYMMDD.jsonl
+  "retention_days": 7,  // 按天清理
+  "max_mb": 64          // 总量上限，超了删最旧的
+}
+```
+
+**归档只写元数据**：时间、请求 id、模型、账号（uid 后 8 位掩码）、状态码、
+结果、耗时、首字节时间、响应字节数、错误码、来源 IP、User-Agent。
+**不写提示词、不写回复、不写任何凭证。** 队列满时丢弃并计数，不会阻塞请求。
+
+首字节时间（`ttfb_ms`）在这里比总耗时更有信息量：免费模型一次性回报整段答案，
+所以 TTFB 等于总耗时；两者一旦不同，说明上游开始分帧了。
+
 ## 文档
 
 - [`docs/PROTOCOL.md`](docs/PROTOCOL.md) —— 逆向出的完整协议：
@@ -126,15 +155,16 @@ cmd/
 internal/
   capyauth/    Clerk：client JWT → session JWT，以及无头密码/验证码登录
   capyprofile/ 读取本机 Capy profile（DPAPI 解密，带平台构建标签）
-  panel/       管理面板：账号 CRUD、登录、模型策略
+  devicetunnel/ 设备隧道：让服务器自己成为在线 Capy 设备
+  panel/       管理面板：账号 CRUD、登录、模型策略、日志
   publicapi/   Capy 官方公开 API：原生 SSE 流、消息、文件、用量
+  reqlog/      请求级指标与 JSONL 归档（脱敏）
   upstream/    Capy 业务 API 客户端（/app）、事件解析、模型与设备列表
   pool/        多账号池
   server/      OpenAI 兼容面
   store/       账号持久化
   config/      配置（含可读时长类型）
 capture/       mitmproxy 抓包套件
-scripts/       privacy_scan.py / scan_history.py
 docs/          协议与部署文档
 ```
 
@@ -150,26 +180,6 @@ docs/          协议与部署文档
 - **不能注册**：Clerk 的 sign-up 要 captcha。
 - **建线程必须走 `/app`**：公开的 `POST /api/v1/threads` 要求 project，而免费账号
   的组织里通常没有 project。
-
-## 隐私防护
-
-提交前必须跑：
-
-```bash
-python scripts/privacy_scan.py            # 已跟踪 + 已暂存
-python scripts/privacy_scan.py --all      # 整个工作树
-python scripts/privacy_scan.py --msg "提交信息"
-python scripts/scan_history.py            # 全部历史 blob（改文件不抹历史）
-```
-
-命中即停：修掉、重扫、再提交。CI 里跑 `privacy_scan.py`（`.github/workflows/privacy-scan.yml`）。
-
-`scan_history.py` 是单独的一道：**修掉当前文件不会让旧提交里的内容消失**，
-按 SHA 仍可取到。所以把仓库改成公开之前，必须扫一遍全部历史。
-
-两个脚本都只报 `文件:行号 [规则名]`，**从不打印命中的值**——
-扫描脚本本身是公开的，它不能成为泄露源。扫到 0 个文件时它们会报错退出
-（退出码 2），而不是报告 "OK"：静默空扫是最危险的失败方式，它给的是虚假保证。
 
 `.gitignore` 挡住的目录：`auths/`（账号 client JWT）、`config.json`（api_key）、
 `_test/`、`dist/`、`capture/out/`（抓包原始数据）、`data/`。
