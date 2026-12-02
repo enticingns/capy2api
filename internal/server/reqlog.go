@@ -171,10 +171,21 @@ func outcomeFor(status int, errCode string) string {
 	}
 }
 
-// clientIP returns the caller address, honouring a proxy header only when one
-// is present. The gateway usually sits behind Caddy, so the socket peer is
-// almost always the proxy itself.
+// clientIP returns the caller address as best the proxy chain reveals it.
+//
+// Order matters. Behind Cloudflare, the edge does not put the visitor in
+// X-Forwarded-For; it puts itself there and sends the visitor in
+// CF-Connecting-IP. Reading X-Forwarded-For first recorded the edge node's
+// address for every request, which looked like a client that kept changing
+// networks.
+//
+// These headers are only as trustworthy as the proxy in front: a caller that
+// reaches the origin directly can set any of them. This value is for
+// diagnostics, never for an access decision.
 func clientIP(r *http.Request) string {
+	if v := r.Header.Get("Cf-Connecting-Ip"); v != "" {
+		return trimSpace(v)
+	}
 	if v := r.Header.Get("X-Forwarded-For"); v != "" {
 		// Left-most entry is the original client.
 		for i := 0; i < len(v); i++ {
@@ -208,10 +219,21 @@ func trimSpace(s string) string {
 }
 
 // truncateUA bounds the user-agent so one hostile header cannot bloat a record.
+//
+// The bound is in bytes and includes the ellipsis, since the point is the size
+// of what gets stored, not the number of runes.
 func truncateUA(ua string) string {
 	const max = 120
 	if len(ua) <= max {
 		return ua
 	}
-	return ua[:max] + "…"
+	cut := max - len("…")
+	if cut < 0 {
+		cut = 0
+	}
+	// Do not split a multi-byte rune in half.
+	for cut > 0 && cut < len(ua) && (ua[cut]&0xC0) == 0x80 {
+		cut--
+	}
+	return ua[:cut] + "…"
 }
