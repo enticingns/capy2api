@@ -385,6 +385,78 @@ func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID string, emit
 	return nil
 }
 
+// retryableUpstream reports whether a failed attempt is worth repeating on a
+// different account.
+//
+// The case that motivated this: an account whose Capy device is not connected
+// answers every jam creation with 400 "This device is offline". That is not a
+// problem with the request, so another account usually succeeds. Deterministic
+// failures (bad request, rejected credential) must not be retried, or a broken
+// account would burn the whole rotation budget on every call.
+func retryableUpstream(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, s := range []string{
+		"device is offline",
+		"502", "503", "504",
+		"timeout", "deadline exceeded", "connection reset", "connection refused",
+		"no healthy",
+	} {
+		if strings.Contains(msg, s) {
+			return true
+		}
+	}
+	return false
+}
+
+// runWithRotation runs one exchange, moving to another account when the attempt
+// fails for a reason that a different account could avoid.
+//
+// It returns how many times emit was called. Once anything has been emitted the
+// answer is already on the wire, so a retry would duplicate text; in that case
+// the error is returned as-is and the caller keeps the partial answer.
+func (s *Server) runWithRotation(ctx context.Context, key, prompt, model string, emit func(string) error) (int, error) {
+	tries := s.cfg.Upstream.MaxRotate
+	if tries <= 0 {
+		tries = 1
+	}
+	var (
+		tried   []string
+		lastErr error
+	)
+	for attempt := 0; attempt < tries; attempt++ {
+		l, err := s.pool.Acquire(ctx, tried, "")
+		if err != nil {
+			if lastErr != nil {
+				return 0, fmt.Errorf("%v (after %d account(s): %w)", lastErr, attempt, err)
+			}
+			return 0, err
+		}
+		uid := l.Acc.UID
+		emitted := 0
+
+		err = s.runExchange(ctx, l, key, prompt, model, func(text string) error {
+			emitted++
+			return emit(text)
+		})
+		l.NoteResult(err)
+		l.Release()
+
+		if err == nil {
+			return emitted, nil
+		}
+		lastErr = err
+		if emitted > 0 || ctx.Err() != nil || !retryableUpstream(err) {
+			return emitted, err
+		}
+		tried = append(tried, uid)
+		log.Printf("chat: account %s failed (%v); rotating to another account", uid, err)
+	}
+	return 0, lastErr
+}
+
 // flushProse emits buffered text-block output when message_user never spoke
 // during the turn. Without this, a model that only ever writes prose blocks
 // would return an empty answer.
@@ -399,19 +471,11 @@ func (s *Server) flushProse(buf *strings.Builder, usedMessageUser bool, emit fun
 
 // blockingChat aggregates the stream into a single non-streaming response.
 func (s *Server) blockingChat(w http.ResponseWriter, r *http.Request, req *chatRequest, prompt, model, key string) {
-	l, err := s.pool.Acquire(r.Context(), nil, "")
-	if err != nil {
-		writeErr(w, http.StatusServiceUnavailable, "no_account", err.Error())
-		return
-	}
-	defer l.Release()
-
 	var sb strings.Builder
-	err = s.runExchange(r.Context(), l, key, prompt, model, func(text string) error {
+	_, err := s.runWithRotation(r.Context(), key, prompt, model, func(text string) error {
 		sb.WriteString(text)
 		return nil
 	})
-	l.NoteResult(err)
 	if err != nil {
 		log.Printf("chat: jam exchange failed (key=%q model=%q): %v", key, model, err)
 	}
@@ -489,24 +553,11 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *chatReq
 		}},
 	})
 
-	l, err := s.pool.Acquire(r.Context(), nil, "")
-	if err != nil {
-		msg := err.Error()
-		chunk(&msg, strPtr("stop"))
-		_, _ = w.Write([]byte("data: [DONE]\n\n"))
-		if canFlush {
-			flusher.Flush()
-		}
-		return
-	}
-	defer l.Release()
-
-	exErr := s.runExchange(r.Context(), l, key, prompt, model, func(text string) error {
+	_, exErr := s.runWithRotation(r.Context(), key, prompt, model, func(text string) error {
 		t := text
 		chunk(&t, nil)
 		return nil
 	})
-	l.NoteResult(exErr)
 	if exErr != nil {
 		log.Printf("chat stream: jam exchange failed (key=%q model=%q): %v", key, model, exErr)
 	}

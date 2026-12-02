@@ -31,6 +31,13 @@ type Account struct {
 	// (device_...). Thread creation binds to it so the agent runs on the
 	// machine the account is logged into, which is how Capy works.
 	DeviceID string `json:"device_id,omitempty"`
+	// DeviceOnline is the last observed connectivity of that device. Capy
+	// refuses to create a thread on a device whose tunnel has no client
+	// attached ("This device is offline"), and the record existing is not
+	// enough. Cached rather than probed so listing accounts stays cheap.
+	DeviceOnline bool `json:"device_online"`
+	// DeviceCheckedAt is when DeviceOnline was last set.
+	DeviceCheckedAt time.Time `json:"device_checked_at,omitempty"`
 	// APIKey is an org API key (capy_...) used for the documented public API:
 	// native SSE streaming, files and usage. Unlike ClientJWT it does not
 	// rotate, so the stream path never needs a token refresh.

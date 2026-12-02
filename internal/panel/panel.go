@@ -14,6 +14,7 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -75,6 +76,7 @@ func (p *Panel) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /panel/api/accounts/{uid}/enable", p.guard(p.setEnabled(true)))
 	mux.HandleFunc("POST /panel/api/accounts/{uid}/disable", p.guard(p.setEnabled(false)))
 	mux.HandleFunc("POST /panel/api/accounts/{uid}/test", p.guard(p.testAccount))
+	mux.HandleFunc("POST /panel/api/accounts/{uid}/device/enroll", p.guard(p.deviceEnroll))
 	mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.guard(p.removeAccount))
 }
 
@@ -149,6 +151,9 @@ type accountView struct {
 	// HasAPIKey reports whether this account streams over the public API
 	// (native SSE) rather than the polling fallback.
 	HasAPIKey bool `json:"has_api_key"`
+	// DeviceOnline is the last observed device connectivity. False with a
+	// DeviceID means threads cannot run until something connects.
+	DeviceOnline bool `json:"device_online"`
 	// Warnings are operator-actionable problems that do not block saving.
 	Warnings []string `json:"warnings,omitempty"`
 }
@@ -165,12 +170,17 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 			UID: a.UID, Email: a.Email, Name: a.Name,
 			SessionID: a.SessionID, OrgIDs: a.OrgIDs, DeviceID: a.DeviceID,
 			Enabled: a.Enabled, CreatedAt: a.CreatedAt, HasAPIKey: a.APIKey != "",
+			DeviceOnline: a.DeviceOnline,
 		}
 		if len(a.OrgIDs) == 0 {
 			v.Warnings = append(v.Warnings, "no organization bound")
 		}
 		if a.DeviceID == "" {
 			v.Warnings = append(v.Warnings, "no device id: thread creation will fail")
+		} else if !a.DeviceOnline && !a.DeviceCheckedAt.IsZero() {
+			// Only warn once we have actually observed the device, so a fresh
+			// account is not flagged before its first check.
+			v.Warnings = append(v.Warnings, "device offline: no client connected to the Capy device tunnel")
 		}
 		if e := p.d.Pool.Get(a.UID); e != nil {
 			v.Healthy = e.Healthy()
@@ -545,6 +555,26 @@ func (p *Panel) testAccount(w http.ResponseWriter, r *http.Request) {
 			res["api_key_minted"] = true
 		}
 	}
+	// Record whether the bound device is actually usable: a device with no
+	// client attached cannot run a thread, which is the difference between
+	// "account configured" and "account works".
+	if acc.DeviceID != "" {
+		if devs, derr := p.d.Client.ListDevices(ctx, jwt, acc.DefaultOrg()); derr == nil {
+			for _, d := range devs {
+				if d.ID != acc.DeviceID {
+					continue
+				}
+				acc.DeviceOnline = d.Connected
+				acc.DeviceCheckedAt = time.Now().UTC()
+				changed = true
+				res["device_online"] = d.Connected
+				if !d.Connected {
+					res["device_warning"] = "设备离线：需要 Capy 桌面端在该设备上运行，或接入无头设备隧道"
+				}
+				break
+			}
+		}
+	}
 	if changed {
 		if err := p.d.Store.Save(acc); err == nil {
 			_ = p.d.Pool.Sync(p.d.Store)
@@ -574,6 +604,111 @@ func (p *Panel) removeAccount(w http.ResponseWriter, r *http.Request) {
 	}
 	p.d.Pool.Remove(uid)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid})
+}
+
+// deviceEnroll creates a device binding for one account and stores the result.
+//
+// This is the "machine binding code" flow, run end to end server-side: request
+// a code, approve it for the account's org, poll until enrolled. Approving uses
+// the same session JWT the gateway already holds, so an operator does not have
+// to paste the code into Capy's UI.
+//
+// Enrolling makes the device exist. It does not make it online — Capy still
+// requires a client attached to the device tunnel — so the response reports
+// Enrolled and Online separately rather than implying success means usable.
+func (p *Panel) deviceEnroll(w http.ResponseWriter, r *http.Request) {
+	uid := r.PathValue("uid")
+	acc, err := p.d.Store.Get(uid)
+	if err != nil {
+		fail(w, http.StatusNotFound, "not_found", "no such account")
+		return
+	}
+	org := acc.DefaultOrg()
+	if org == "" {
+		fail(w, http.StatusBadRequest, "no_org", "account has no organization")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	defer cancel()
+
+	jwt, err := p.d.Auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
+	if err != nil {
+		fail(w, http.StatusBadGateway, "token_failed", err.Error())
+		return
+	}
+
+	host := r.URL.Query().Get("name")
+	if host == "" {
+		if h, herr := os.Hostname(); herr == nil {
+			host = h
+		}
+	}
+	code, err := p.d.Client.StartDeviceCode(ctx, jwt, host, "linux", "x86_64")
+	if err != nil {
+		fail(w, http.StatusBadGateway, "code_failed", err.Error())
+		return
+	}
+	if err := p.d.Client.ApproveDeviceCode(ctx, jwt, org, code.UserCode, host); err != nil {
+		fail(w, http.StatusBadGateway, "approve_failed", err.Error())
+		return
+	}
+
+	interval := time.Duration(code.PollIntervalSeconds) * time.Second
+	if interval < time.Second {
+		interval = 2 * time.Second
+	}
+	deadline := time.Now().Add(60 * time.Second)
+	var enrolled *upstream.DeviceEnrollment
+	for time.Now().Before(deadline) {
+		res, perr := p.d.Client.PollDeviceCode(ctx, jwt, code.DeviceCode)
+		if perr != nil {
+			fail(w, http.StatusBadGateway, "poll_failed", perr.Error())
+			return
+		}
+		switch res.Status {
+		case "approved":
+			enrolled = res
+		case "denied", "expired":
+			fail(w, http.StatusBadGateway, "code_"+res.Status, "绑定码被拒绝或已过期，请重试")
+			return
+		}
+		if enrolled != nil {
+			break
+		}
+		select {
+		case <-ctx.Done():
+			fail(w, http.StatusGatewayTimeout, "poll_timeout", "等待设备批准超时")
+			return
+		case <-time.After(interval):
+		}
+	}
+	if enrolled == nil {
+		fail(w, http.StatusGatewayTimeout, "poll_timeout", "等待设备批准超时")
+		return
+	}
+
+	acc.DeviceID = enrolled.DeviceID
+	acc.DeviceOnline = false
+	acc.DeviceCheckedAt = time.Now().UTC()
+	if err := p.d.Store.Save(acc); err != nil {
+		fail(w, http.StatusInternalServerError, "save_failed", err.Error())
+		return
+	}
+	if err := p.d.Pool.Sync(p.d.Store); err != nil {
+		fail(w, http.StatusInternalServerError, "reload_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":             true,
+		"uid":            acc.UID,
+		"device_id":      enrolled.DeviceID,
+		"device_name":    enrolled.Name,
+		"online":         false,
+		"user_code":      code.UserCode,
+		"verification":   code.VerificationURL,
+		"device_token":   enrolled.Token != "",
+		"note": "设备已注册但未在线：需要有客户端连接 Capy 设备隧道后，线程才能执行",
+	})
 }
 
 // ---- config -----------------------------------------------------------------
@@ -637,7 +772,7 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 // ---- helpers ----------------------------------------------------------------
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
-	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
 }

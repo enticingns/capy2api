@@ -134,6 +134,11 @@ function renderAccounts(list) {
     // over the documented public API, polling is the slower fallback.
     st.append(document.createTextNode(' '), pill(a.has_api_key ? 'SSE' : '轮询',
       a.has_api_key ? 'ok' : 'warn'));
+    // A bound device that is not connected cannot run a thread at all.
+    if (a.device_id) {
+      st.append(document.createTextNode(' '),
+        pill(a.device_online ? '设备在线' : '设备离线', a.device_online ? 'ok' : 'bad'));
+    }
     if (a.in_flight) st.append(document.createTextNode(' '), text(a.in_flight + ' 进行中', 'muted'));
     if (a.fails) st.append(document.createTextNode(' '), text('失败 ' + a.fails, 'muted'));
     if (a.warnings && a.warnings.length) {
@@ -161,6 +166,7 @@ function renderAccounts(list) {
     acts.style.gap = '6px';
     acts.append(
       actionBtn('测试', () => runTest(a.uid)),
+      actionBtn('绑定设备', () => enrollDevice(a.uid)),
       actionBtn(a.enabled ? '禁用' : '启用', () => setEnabled(a.uid, !a.enabled)),
       actionBtn('删除', () => removeAccount(a.uid), 'danger'),
     );
@@ -317,6 +323,18 @@ async function runTest(uid) {
 async function setEnabled(uid, on) {
   await api('/panel/api/accounts/' + encodeURIComponent(uid) + '/' + (on ? 'enable' : 'disable'), { method: 'POST' });
   toast(on ? '已启用' : '已禁用', 'ok');
+  await load();
+}
+
+// enrollDevice runs Capy's binding-code flow for this account.
+//
+// Enrolling only creates the device record. Capy refuses to run a thread on a
+// device with no client attached, so the toast says so explicitly instead of
+// implying the account is now usable.
+async function enrollDevice(uid) {
+  toast('正在生成绑定码并注册设备…', '');
+  const r = await api('/panel/api/accounts/' + encodeURIComponent(uid) + '/device/enroll', { method: 'POST' });
+  toast('设备已注册 ' + (r.device_id || '') + '，但未在线：需要有客户端连上 Capy 设备隧道才能执行线程', 'err');
   await load();
 }
 
