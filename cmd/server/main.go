@@ -15,6 +15,7 @@ import (
 
 	"capy2api/internal/capyauth"
 	"capy2api/internal/config"
+	"capy2api/internal/devicetunnel"
 	"capy2api/internal/panel"
 	"capy2api/internal/pool"
 	"capy2api/internal/server"
@@ -48,6 +49,17 @@ func main() {
 	client := upstream.NewClient(cfg)
 	srv := server.New(cfg, p, authMgr, client)
 
+	// Hold a device tunnel per account that has one, so Capy considers those
+	// devices online and will run threads on them.
+	tunnels := devicetunnel.NewManager(cfg)
+	accounts, _ := st.List()
+	tunnels.Start(context.Background(), accounts)
+	defer tunnels.Stop()
+	if cfg.DeviceTunnel.Enabled {
+		log.Printf("device tunnel: enabled (allow_bash=%v, worktree_base=%s)",
+			cfg.DeviceTunnel.AllowBash, cfg.DeviceTunnel.WorktreeBase)
+	}
+
 	// The panel writes config back to the path we loaded it from, so a policy
 	// change survives a restart. With -config="" that pointer is nil and the
 	// panel serves config read-only rather than pretending to save.
@@ -57,6 +69,7 @@ func main() {
 		saveCfg = func(c *config.Config) error { return c.Save(abs) }
 	}
 	panelUI := panel.New(panel.Deps{
+		Tunnels:    tunnels,
 		APIKey:     cfg.APIKey,
 		Store:      st,
 		Pool:       p,

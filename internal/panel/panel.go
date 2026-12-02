@@ -22,6 +22,7 @@ import (
 
 	"capy2api/internal/capyauth"
 	"capy2api/internal/config"
+	"capy2api/internal/devicetunnel"
 	"capy2api/internal/pool"
 	"capy2api/internal/publicapi"
 	"capy2api/internal/store"
@@ -43,6 +44,9 @@ type Deps struct {
 	// SaveConfig persists cfg back to ConfigPath. Optional; nil disables the
 	// write endpoints.
 	SaveConfig func(*config.Config) error
+	// Tunnels reports and manages the per-account device tunnels. Optional:
+	// nil means the feature is off and the panel hides it.
+	Tunnels *devicetunnel.Manager
 }
 
 // Panel handles /panel/*.
@@ -188,6 +192,17 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 			v.Fails = e.Fails()
 			v.LastError = e.LastError()
 			v.LastUsed = e.LastUsed()
+		}
+		// A live tunnel is the authority on connectivity; the cached flag is
+		// only the last observation and goes stale the moment a process exits.
+		if p.d.Tunnels != nil {
+			online, terr, enabled := p.d.Tunnels.Status(a.UID)
+			if enabled && a.DeviceToken != "" {
+				v.DeviceOnline = online
+				if terr != "" && !online {
+					v.Warnings = append(v.Warnings, "tunnel: "+terr)
+				}
+			}
 		}
 		views = append(views, v)
 	}
@@ -637,10 +652,13 @@ func (p *Panel) deviceEnroll(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	host := r.URL.Query().Get("name")
-	if host == "" {
+	// The device reports a hostname to Capy and it shows up in the account's
+	// device list. Prefer a random one: a shared server hostname would make
+	// every account look identical, and it identifies the host for no benefit.
+	host := devicetunnel.SanitizeName(r.URL.Query().Get("name"))
+	if r.URL.Query().Get("name") == "" && !p.d.Cfg.DeviceTunnel.RandomizeName {
 		if h, herr := os.Hostname(); herr == nil {
-			host = h
+			host = devicetunnel.SanitizeName(h)
 		}
 	}
 	code, err := p.d.Client.StartDeviceCode(ctx, jwt, host, "linux", "x86_64")
@@ -688,6 +706,8 @@ func (p *Panel) deviceEnroll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	acc.DeviceID = enrolled.DeviceID
+	acc.DeviceName = enrolled.Name
+	acc.DeviceToken = enrolled.Token
 	acc.DeviceOnline = false
 	acc.DeviceCheckedAt = time.Now().UTC()
 	if err := p.d.Store.Save(acc); err != nil {
@@ -698,6 +718,13 @@ func (p *Panel) deviceEnroll(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "reload_failed", err.Error())
 		return
 	}
+	// Bring the device online straight away when the gateway holds tunnels;
+	// otherwise the operator would have to restart to use the new device.
+	tunnelStarted := false
+	if p.d.Tunnels != nil && p.d.Tunnels.Enabled() && enrolled.Token != "" {
+		p.d.Tunnels.Ensure(acc)
+		tunnelStarted = true
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":             true,
 		"uid":            acc.UID,
@@ -707,7 +734,8 @@ func (p *Panel) deviceEnroll(w http.ResponseWriter, r *http.Request) {
 		"user_code":      code.UserCode,
 		"verification":   code.VerificationURL,
 		"device_token":   enrolled.Token != "",
-		"note": "设备已注册但未在线：需要有客户端连接 Capy 设备隧道后，线程才能执行",
+		"tunnel_started": tunnelStarted,
+		"note":           "设备已注册；若已开启 device_tunnel，网关会立刻建立隧道使其上线",
 	})
 }
 

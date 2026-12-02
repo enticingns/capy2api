@@ -569,3 +569,118 @@ poll 恰好落在轮次结束后多久，SSE 的 `done` 帧是精确的。
 `/api/v1/threads/{id}/message` 在 `/app` 建的无 project 线程上实测可用（200），
 所以后续可以逐步把发消息也迁过去。
 
+
+## 10. 设备隧道（让服务器自己当设备）
+
+### 10.1 为什么需要
+
+Capy 的线程跑在**设备**上，不是云端。绑定了设备之后建线程仍然会失败：
+
+```
+POST /app/orgs/{org}/jams -> 400
+{"_tag":"capy/InvalidRequest","message":"This device is offline"}
+```
+
+设备记录存在 ≠ 设备可用。**必须有客户端连在设备隧道上**，Capy 才认为它在线。
+桌面端就是那个客户端；本项目的 `internal/devicetunnel` 是它的替代实现，
+让服务器自己成为一台在线设备，不再依赖任何桌面安装。
+
+### 10.2 握手
+
+```
+dials wss://device-tunnel-production.cloud.capy.ai/tunnel
+      Authorization: Bearer <capyd_ token>
+```
+
+鉴权走**握手阶段的 HTTP 头**，不是帧内字段。token 来自绑定流程
+（`POST /app/devices/code` → approve → poll 返回的 `enrolled.token`），
+49 字符，`capyd_` 前缀。
+
+连上后客户端必须先发 hello：
+
+```json
+{"type":"hello","contractVersion":2,"deviceId":"device_...",
+ "hostname":"srv-xxxxxxxx","os":"linux","arch":"x86_64",
+ "workspaces":[],"worktreeBase":"/path","clientVersion":"..."}
+```
+
+服务端依次回：
+
+```
+<- {"type":"ping"}                                  → {"type":"pong"}
+<- {"type":"session-config","backingId":...,"bearer":...,"transferSecret":...}
+      → {"type":"workspaces-changed","workspaces":[]} 然后 {"type":"ready"}
+<- {"type":"preference-changed","autoSync":true}
+```
+
+**顺序是个坑**：必须先进入读循环再等 `session-config`。如果先阻塞等它，
+那帧只能由读循环收到，就会死锁——本项目第一版正是卡在这里，表现为
+"连上了但 20 秒无响应"。
+
+`session-config` 里带 `bearer` 和 `transferSecret`，属于密钥，**不能写日志**。
+
+### 10.3 机器 RPC
+
+服务端要设备干活时开一个流：
+
+```
+<- {"type":"open","streamId":N,"path":"/v1/invocations","headers":{...}}
+<- 二进制帧：4 字节大端 streamId + body
+<- {"type":"close","streamId":N}
+```
+
+请求体是 `{"handler":"...","params":{...}}`，客户端回三段：
+
+```
+→ {"type":"response","streamId":N,"status":200,
+   "headers":{"content-type":"application/json","content-length":"..."}}
+→ 二进制帧：4 字节大端 streamId + JSON body
+→ {"type":"close","streamId":N}
+```
+
+结果信封两种形态：
+
+```json
+{"status":"succeeded","result":{...}}
+{"status":"failed","error":{"code":"MachineServer.*","message":"..."}}
+```
+
+已实现并实测的 handler：
+
+| handler | 参数 | 说明 |
+|---|---|---|
+| `worktree_ensure` | `root` | 建目录，拒绝逃出 worktreeBase |
+| `worktree_list` | — | 返回空列表 |
+| `volume_landed` | `mounts` | 直接回报已就绪 |
+| `volume_probe` | `mounts` | 检查挂载点是否存在 |
+| `bash` | `command`, `timeoutSeconds` | **默认关闭**，见 10.4 |
+| `bash_output` | — | 固定回 `not-running`（命令跑完即返回） |
+| `read` | `path`, `offset`, `limit` | 按行切片 |
+| `write` | `path`, `content` | 整文件写入 |
+| `edit` | `path`, `oldString`, `newString`, `replaceAll` | 唯一匹配才改 |
+| `file_read` | `path` | 带 sha256，不存在回 `missing` |
+| `file_write` | `path`, `content`, `baseSha` | sha 不匹配回 `conflict` |
+
+除 `bash` 外所有路径都经 `resolveIn` 限制在 `worktree_base` 内，
+并做 `EvalSymlinks`，防止软链接跳出沙箱。
+
+### 10.4 安全边界
+
+`bash` 执行的是**远端 agent 发来的任意命令**，以服务进程的用户身份运行。
+这是协议本身的性质，不是实现缺陷。因此：
+
+- 默认 `allow_bash: false`，未开启时回 `MachineServer.Unavailable`
+- 开启前应把服务用户权限压到最小，并对 `worktree_base` 单独设权限
+- 设备 token 等同于该设备的身份凭证，泄露即可被他人当作该设备接入
+
+### 10.5 实测结果
+
+两个账号各自绑一个随机名设备（`srv-xxxxxxxx`），服务器持两条独立隧道：
+
+```
+device tunnel: online as srv-382nq7vv (device_01M8V83ST...)
+device tunnel: online as srv-tbx6llxl (device_01M8V83QT...)
+```
+
+生产环境连续 6 次对话：**6/6 成功**，耗时 7.4–11.9s，全部走
+`jam=... done via public SSE`，桌面端自始至终未运行。

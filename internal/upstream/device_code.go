@@ -24,11 +24,11 @@ import (
 
 // DeviceCode is a freshly requested binding code.
 type DeviceCode struct {
-	UserCode       string `json:"userCode"`
-	DeviceCode     string `json:"deviceCode"`
-	VerificationURL string `json:"verificationUrl"`
-	ExpiresInSeconds int   `json:"expiresInSeconds"`
-	PollIntervalSeconds int `json:"pollIntervalSeconds"`
+	UserCode            string `json:"userCode"`
+	DeviceCode          string `json:"deviceCode"`
+	VerificationURL     string `json:"verificationUrl"`
+	ExpiresInSeconds    int    `json:"expiresInSeconds"`
+	PollIntervalSeconds int    `json:"pollIntervalSeconds"`
 }
 
 // StartDeviceCode asks Capy for a binding code for this host.

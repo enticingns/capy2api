@@ -95,6 +95,27 @@ type Config struct {
 		// point.
 		AllowUnknown bool `json:"allow_unknown"`
 	} `json:"models"`
+
+	// DeviceTunnel lets the gateway be its own Capy device.
+	//
+	// Capy only runs a thread on a device that has a client attached to its
+	// tunnel, so without this every account needs a desktop install on some
+	// machine. With it the server holds the tunnel open itself.
+	DeviceTunnel struct {
+		// Enabled starts a tunnel for every account that has a device token.
+		Enabled bool `json:"enabled"`
+		// AllowBash exposes the bash RPC. It runs commands from a remote agent
+		// as this service's user, so it is off by default and should stay off
+		// unless the operator accepts that.
+		AllowBash bool `json:"allow_bash"`
+		// WorktreeBase is the directory tree file handlers may touch. Defaults
+		// to <data_dir>/worktrees.
+		WorktreeBase string `json:"worktree_base"`
+		// RandomizeName gives each enrolled device a random hostname instead of
+		// the machine's real one. On by default: otherwise every account shows
+		// up under the same name, which is also needlessly identifying.
+		RandomizeName bool `json:"randomize_name"`
+	} `json:"device_tunnel"`
 }
 
 // Defaults returns a config populated with values confirmed against the real
@@ -119,6 +140,11 @@ func Defaults() *Config {
 	c.Pool.MaxInFlight = 2
 	c.Pool.SessionSticky = true
 	c.Pool.StickyTTL = Duration(30 * time.Minute)
+	// Off by default: holding a device tunnel means answering a remote agent's
+	// machine RPCs from this host, which an operator should opt into knowingly.
+	c.DeviceTunnel.Enabled = false
+	c.DeviceTunnel.AllowBash = false
+	c.DeviceTunnel.RandomizeName = true
 	c.Upstream.Timeout = Duration(300 * time.Second)
 	c.Upstream.HeaderTimeout = Duration(30 * time.Second)
 	c.Upstream.DefaultDelivery = "queue"

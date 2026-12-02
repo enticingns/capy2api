@@ -17,7 +17,7 @@ func TestRetryableUpstream(t *testing.T) {
 	}{
 		{
 			name: "device offline is the case this exists for",
-			err: errors.New(`POST /orgs/org_x/jams -> 400: {"_tag":"capy/InvalidRequest","message":"This device is offline"}`),
+			err:  errors.New(`POST /orgs/org_x/jams -> 400: {"_tag":"capy/InvalidRequest","message":"This device is offline"}`),
 			want: true,
 		},
 		{

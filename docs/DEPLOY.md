@@ -120,6 +120,54 @@ Caddy 会自己申请 Let's Encrypt 证书并续期，日志里看到
 无论是否套域名，**唯一的访问控制就是 `config.json` 里的 `api_key`**。暴露到公网前
 先确认它足够强（默认生成的就是 48 位十六进制随机串）。
 
+## 设备隧道：不依赖桌面端
+
+Capy 只把线程跑在**在线**的设备上。绑定设备只是登记，还必须有人连在设备隧道上。
+默认情况下那个客户端就是 Capy 桌面端；打开 `device_tunnel` 后改由网关自己承担。
+
+```jsonc
+"device_tunnel": {
+  "enabled": true,          // 为每个有 device_token 的账号建立隧道
+  "allow_bash": false,      // 是否允许远端 agent 执行命令，见下
+  "worktree_base": "/opt/capy2api/data/worktrees",
+  "randomize_name": true    // 绑定时生成随机设备名，不用真实主机名
+}
+```
+
+开起来之后：
+
+1. 面板对账号点「绑定设备」，服务器会生成绑定码、自动批准、拿到 `capyd_` token
+2. 隧道立刻建立，几秒后该设备变为在线（日志 `device tunnel: online as ...`）
+3. 面板上账号行显示「设备在线」，对话即可执行
+
+`worktree_base` 需要服务用户可写：
+
+```bash
+mkdir -p /opt/capy2api/data/worktrees
+chown -R capy2api:capy2api /opt/capy2api/data
+```
+
+### 关于 allow_bash
+
+它是这套方案里唯一的高危项：远端 agent 发来的命令会以 **`capy2api` 服务用户的身份**
+在 `worktree_base` 下执行。默认关闭，关闭时 agent 收到
+`MachineServer.Unavailable: bash is disabled on this device`。
+
+打开前请确认你接受这个前提，并且：
+
+- 服务用户不要有 sudo 权限，不要能写 `/etc`、`/opt/capy2api/config.json`
+- `worktree_base` 之外的目录对它不可写（systemd 单元已经用 `ProtectSystem=strict`
+  把整个文件系统设成只读，只有 `data/`、`auths/`、`config.json` 可写）
+- 目前**不打算**让它在受限 shell 里跑：项目只做免费模型反代，文件读写够用，
+  bash 开着就意味着信任 Capy 那一侧
+
+### 设备身份的随机化
+
+`randomize_name: true` 时，每次绑定生成一个 `srv-xxxxxxxx` 形式的随机主机名。
+不用真实主机名有两个原因：所有账号都叫 `localhost` 无法区分，而且真实主机名会
+暴露服务器标识。想要固定名字可以在绑定请求里带 `?name=`。
+
+
 
 ## 换账号
 

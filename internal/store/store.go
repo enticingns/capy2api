@@ -38,6 +38,14 @@ type Account struct {
 	DeviceOnline bool `json:"device_online"`
 	// DeviceCheckedAt is when DeviceOnline was last set.
 	DeviceCheckedAt time.Time `json:"device_checked_at,omitempty"`
+	// DeviceToken is the device's capyd_ credential, used to open the Capy
+	// device tunnel. It is what makes the device "online": without a live
+	// tunnel client, Capy refuses to run a thread on it.
+	//
+	// A secret, exactly like ClientJWT: never log it.
+	DeviceToken string `json:"device_token,omitempty"`
+	// DeviceName is the hostname this device registered under.
+	DeviceName string `json:"device_name,omitempty"`
 	// APIKey is an org API key (capy_...) used for the documented public API:
 	// native SSE streaming, files and usage. Unlike ClientJWT it does not
 	// rotate, so the stream path never needs a token refresh.
