@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"flag"
+	"io"
 	"log"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"capy2api/internal/devicetunnel"
 	"capy2api/internal/panel"
 	"capy2api/internal/pool"
+	"capy2api/internal/reqlog"
 	"capy2api/internal/server"
 	"capy2api/internal/store"
 	"capy2api/internal/upstream"
@@ -35,6 +37,21 @@ func main() {
 	}
 	_ = generated
 
+	// Mirror the standard logger into an in-memory ring so the panel can show
+	// recent activity without shelling into the host. stderr stays attached:
+	// journald is still the durable record.
+	logRing := panel.NewRing(1000)
+	log.SetOutput(io.MultiWriter(os.Stderr, logRing))
+
+	// Per-request metrics are always on; the JSONL archive is opt-in.
+	reqLog := reqlog.New(reqlog.Config{
+		Dir:           filepath.Join(cfg.DataDir, "logs"),
+		Enabled:       cfg.Log.Archive,
+		RetentionDays: cfg.Log.RetentionDays,
+		MaxBytes:      int64(cfg.Log.MaxMB) << 20,
+	})
+	defer reqLog.Close()
+
 	st, err := store.Open(cfg.AuthDir)
 	if err != nil {
 		log.Fatalf("open auth dir: %v", err)
@@ -48,6 +65,7 @@ func main() {
 	authMgr := capyauth.NewManager(cfg)
 	client := upstream.NewClient(cfg)
 	srv := server.New(cfg, p, authMgr, client)
+	srv.SetRequestLog(reqLog)
 
 	// Hold a device tunnel per account that has one, so Capy considers those
 	// devices online and will run threads on them.
@@ -70,6 +88,8 @@ func main() {
 	}
 	panelUI := panel.New(panel.Deps{
 		Tunnels:    tunnels,
+		Logs:       logRing,
+		RequestLog: reqLog,
 		APIKey:     cfg.APIKey,
 		Store:      st,
 		Pool:       p,

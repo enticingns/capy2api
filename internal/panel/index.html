@@ -80,6 +80,21 @@
   .kv { display: grid; grid-template-columns: 130px 1fr; gap: 4px 12px; font-size: 13px; }
   .kv div:nth-child(odd) { color: var(--muted); }
   .warnlist { margin: 4px 0 0; padding-left: 16px; font-size: 12px; color: var(--warn); }
+  .logview {
+    font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12px;
+    max-height: 380px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+    line-height: 1.55; background: #10141b; border: 1px solid var(--line);
+    border-radius: 7px; padding: 10px 12px;
+  }
+  .logline { display: block; }
+  .logline .ts { color: #5d6577; margin-right: 8px; }
+  /* Channel colours let a scan pick out tunnel or chat lines without reading. */
+  .logline.chat .msg { color: #9db8e8; }
+  .logline.tunnel .msg { color: #7fd4b0; }
+  .logline.sys .msg { color: var(--muted); }
+  .logline .msg { white-space: pre-wrap; }
+  .logch[aria-pressed="true"] { background: #10141b; border-color: var(--accent); color: var(--accent); }
+  td.num { font-family: ui-monospace, Consolas, monospace; font-size: 12px; white-space: nowrap; }
 </style>
 </head>
 <body>
@@ -228,6 +243,87 @@
   <section>
     <h2>免费模型</h2>
     <div class="pad" id="modelList"><span class="muted">加载中…</span></div>
+  </section>
+
+  <section>
+    <h2>运行指标
+      <button id="metricsBtn" style="float:right;font-size:12px;padding:3px 10px">刷新</button>
+    </h2>
+    <div class="pad kv" id="metricsSummary"><div class="muted">加载中…</div></div>
+    <table>
+      <thead>
+        <tr>
+          <th>时间</th><th>状态</th><th>模型</th><th>账号</th>
+          <th>耗时</th><th>首字节</th><th>字节</th><th>来源</th>
+        </tr>
+      </thead>
+      <tbody id="recentBody">
+        <tr><td colspan="8" class="muted">暂无请求</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>运行日志
+      <span style="float:right;display:flex;gap:6px">
+        <button class="logch" data-ch="" aria-pressed="true" style="font-size:12px;padding:3px 10px">全部</button>
+        <button class="logch" data-ch="chat" aria-pressed="false" style="font-size:12px;padding:3px 10px">对话</button>
+        <button class="logch" data-ch="tunnel" aria-pressed="false" style="font-size:12px;padding:3px 10px">隧道</button>
+        <button class="logch" data-ch="sys" aria-pressed="false" style="font-size:12px;padding:3px 10px">系统</button>
+        <button id="logBtn" style="font-size:12px;padding:3px 10px">刷新</button>
+      </span>
+    </h2>
+    <div class="pad">
+      <div id="logView" class="logview">
+        <span class="muted">加载中…</span>
+      </div>
+      <p class="muted" style="font-size:12px;margin:10px 0 0" id="logNote"></p>
+    </div>
+  </section>
+
+  <section>
+    <h2>请求归档</h2>
+    <div class="pad">
+      <p class="muted" style="margin-top:0;font-size:12px">
+        归档默认关闭（<code>log.archive</code>）。开启后每条请求写一行 JSONL，
+        只含元数据：不写提示词、不写回复、不写任何凭证。
+      </p>
+      <div class="row">
+        <div>
+          <label for="qOutcome">结果</label>
+          <select id="qOutcome">
+            <option value="">全部</option>
+            <option value="success">成功</option>
+            <option value="http_error">HTTP 错误</option>
+            <option value="stream_error">流错误</option>
+            <option value="interrupted">中断</option>
+          </select>
+        </div>
+        <div>
+          <label for="qModel">模型</label>
+          <input id="qModel" placeholder="particle">
+        </div>
+        <div>
+          <label for="qAccount">账号</label>
+          <input id="qAccount" placeholder="uid 后 8 位">
+        </div>
+        <div>
+          <label for="qClientIp">来源 IP</label>
+          <input id="qClientIp" placeholder="1.2.3">
+        </div>
+      </div>
+      <div style="margin-top:12px">
+        <button id="queryBtn" class="primary">查询</button>
+      </div>
+      <table style="margin-top:14px">
+        <thead>
+          <tr><th>时间</th><th>结果</th><th>模型</th><th>账号</th><th>耗时</th><th>来源</th></tr>
+        </thead>
+        <tbody id="archiveBody">
+          <tr><td colspan="6" class="muted">点「查询」读取归档</td></tr>
+        </tbody>
+      </table>
+    </div>
   </section>
 
   <section>

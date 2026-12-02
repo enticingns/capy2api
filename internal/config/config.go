@@ -96,8 +96,22 @@ type Config struct {
 		AllowUnknown bool `json:"allow_unknown"`
 	} `json:"models"`
 
-	// DeviceTunnel lets the gateway be its own Capy device.
+	// Log controls the request log.
 	//
+	// In-memory metrics are always collected. The JSONL archive is opt-in
+	// because it writes to disk on the request path; when off, the panel still
+	// shows counters and the recent ring.
+	Log struct {
+		// Archive writes one JSON line per finished request to <data_dir>/logs.
+		// Only metadata is written: never prompts, completions or credentials.
+		Archive bool `json:"archive"`
+		// RetentionDays prunes archive files older than this. 0 keeps them.
+		RetentionDays int `json:"retention_days"`
+		// MaxMB caps total archive size; oldest files go first. 0 means no cap.
+		MaxMB int `json:"max_mb"`
+	} `json:"log"`
+
+	// DeviceTunnel lets the gateway be its own Capy device.	//
 	// Capy only runs a thread on a device that has a client attached to its
 	// tunnel, so without this every account needs a desktop install on some
 	// machine. With it the server holds the tunnel open itself.
@@ -145,6 +159,11 @@ func Defaults() *Config {
 	c.DeviceTunnel.Enabled = false
 	c.DeviceTunnel.AllowBash = false
 	c.DeviceTunnel.RandomizeName = true
+	// The archive is off by default: writing on the request path should be a
+	// deliberate choice. Metrics work either way.
+	c.Log.Archive = false
+	c.Log.RetentionDays = 7
+	c.Log.MaxMB = 64
 	c.Upstream.Timeout = Duration(300 * time.Second)
 	c.Upstream.HeaderTimeout = Duration(30 * time.Second)
 	c.Upstream.DefaultDelivery = "queue"

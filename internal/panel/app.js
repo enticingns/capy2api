@@ -294,12 +294,185 @@ async function loadUsage() {
 
 // ---- actions ----------------------------------------------------------------
 
+// ---- logs & metrics ---------------------------------------------------------
+
+function hhmmss(iso) {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleTimeString('zh-CN', { hour12: false });
+}
+
+function ms(v) {
+  if (v === null || v === undefined) return '—';
+  if (v >= 1000) return (v / 1000).toFixed(2) + 's';
+  return String(v) + 'ms';
+}
+
+function pct(v) {
+  if (v === null || v === undefined) return '—';
+  return (Number(v) * 100).toFixed(1) + '%';
+}
+
+function renderMetrics(s) {
+  const el = $('metricsSummary');
+  el.replaceChildren();
+  const a = s.archive || {};
+  const rows = [
+    ['已完成', String(s.completed) + ' 次'],
+    ['进行中', String(s.in_flight)],
+    ['成功 / 失败', s.succeeded + ' / ' + s.failed],
+    ['成功率', pct(s.success_rate)],
+    ['HTTP 成功率', pct(s.http_success_rate)],
+    ['平均耗时', ms(Math.round(s.avg_duration_ms || 0))],
+    ['启动时间', hhmmss(s.started_at)],
+    ['归档', a.enabled
+      ? (a.files + ' 个文件，' + (a.bytes / 1024).toFixed(0) + ' KB' +
+         (a.dropped_writes ? '，丢弃 ' + a.dropped_writes : ''))
+      : '未启用'],
+  ];
+  if (a.last_error) rows.push(['归档错误', a.last_error]);
+  for (const [k, v] of rows) {
+    el.append(text(k));
+    el.append(text(v));
+  }
+  renderRecent(s.recent || []);
+}
+
+function renderRecent(events) {
+  const body = $('recentBody');
+  body.replaceChildren();
+  if (!events.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 8;
+    td.append(text('暂无请求', 'muted'));
+    tr.append(td);
+    body.append(tr);
+    return;
+  }
+  // Newest first: the last thing that happened is what an operator wants.
+  for (const e of [...events].reverse()) {
+    const tr = document.createElement('tr');
+    cell(tr, text(hhmmss(e.time), 'muted'));
+    cell(tr, pill(e.ok ? '成功' : (e.outcome || '失败'), e.ok ? 'ok' : 'bad'));
+    cell(tr, mono(e.model || '—'));
+    cell(tr, mono(e.account || '—'));
+    cell(tr, text(ms(e.duration_ms), 'num'));
+    cell(tr, text(e.ttfb_ms ? ms(e.ttfb_ms) : '—', 'num'));
+    cell(tr, text(e.bytes_out ? e.bytes_out + 'B' : '—', 'num'));
+    const src = document.createElement('span');
+    src.className = 'mono';
+    src.textContent = (e.client_ip || '—') + (e.user_agent ? ' · ' + e.user_agent.slice(0, 28) : '');
+    cell(tr, src);
+    body.append(tr);
+  }
+}
+
+async function loadMetrics() {
+  const s = await api('/panel/api/request_metrics');
+  renderMetrics(s);
+}
+
+let logChannel = '';
+
+function renderLogs(entries, dropped) {
+  const el = $('logView');
+  el.replaceChildren();
+  if (!entries || !entries.length) {
+    el.append(text('暂无日志', 'muted'));
+  } else {
+    for (const e of entries) {
+      const line = document.createElement('span');
+      line.className = 'logline ' + (e.ch || 'sys');
+      const ts = document.createElement('span');
+      ts.className = 'ts';
+      ts.textContent = hhmmss(e.ts);
+      const msg = document.createElement('span');
+      msg.className = 'msg';
+      msg.textContent = e.text;
+      line.append(ts, msg);
+      el.append(line);
+    }
+    // Stick to the bottom: the newest line is the interesting one.
+    el.scrollTop = el.scrollHeight;
+  }
+  $('logNote').textContent = dropped
+    ? '缓冲已满，最早的 ' + dropped + ' 行已丢弃'
+    : '';
+}
+
+async function loadLogs() {
+  const q = logChannel ? '?ch=' + encodeURIComponent(logChannel) : '';
+  const r = await api('/panel/api/logs' + q);
+  renderLogs(r.entries || [], r.dropped || 0);
+}
+
+async function loadArchive() {
+  const params = new URLSearchParams();
+  const outcome = ($('qOutcome').value || '').trim();
+  const model = ($('qModel').value || '').trim();
+  const account = ($('qAccount').value || '').trim();
+  const clientIp = ($('qClientIp').value || '').trim();
+  if (outcome) params.set('outcome', outcome);
+  if (model) params.set('model', model);
+  if (account) params.set('account', account);
+  if (clientIp) params.set('client_ip', clientIp);
+  const body = $('archiveBody');
+  body.replaceChildren();
+  const loading = document.createElement('tr');
+  const ltd = document.createElement('td');
+  ltd.colSpan = 6;
+  ltd.append(text('查询中…', 'muted'));
+  loading.append(ltd);
+  body.append(loading);
+
+  const r = await api('/panel/api/request_logs?' + params.toString());
+  body.replaceChildren();
+  if (!r.enabled) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.append(text('归档未启用：在 config.json 里设 log.archive = true 后重启', 'muted'));
+    tr.append(td);
+    body.append(tr);
+    return;
+  }
+  if (!r.entries.length) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 6;
+    td.append(text('没有匹配的记录', 'muted'));
+    tr.append(td);
+    body.append(tr);
+    return;
+  }
+  for (const e of r.entries) {
+    const tr = document.createElement('tr');
+    cell(tr, text(hhmmss(e.time), 'muted'));
+    cell(tr, pill(e.outcome || (e.ok ? 'success' : 'failed'), e.ok ? 'ok' : 'bad'));
+    cell(tr, mono(e.model || '—'));
+    cell(tr, mono(e.account || '—'));
+    cell(tr, text(ms(e.duration_ms), 'num'));
+    cell(tr, text((e.client_ip || '—') + (e.user_agent ? ' · ' + e.user_agent.slice(0, 24) : ''), 'mono'));
+    body.append(tr);
+  }
+}
+
 async function load() {
   const o = await api('/panel/api/overview');
   renderSummary(o);
   renderAccounts(o.accounts);
   renderModels(o.models.free);
   await loadConfig();
+  // Metrics and logs are cheap in-memory reads, so they ride along with a
+  // refresh instead of needing their own click. Failure here must not blank the
+  // rest of the panel: an old server without these endpoints should still show
+  // accounts.
+  await Promise.all([
+    loadMetrics().catch((e) => { $('metricsSummary').replaceChildren(text('指标不可用：' + e.message, 'muted')); }),
+    loadLogs().catch((e) => { $('logView').replaceChildren(text('日志不可用：' + e.message, 'muted')); }),
+  ]);
 }
 
 async function loadConfig() {
@@ -538,6 +711,30 @@ $('sendCodeBtn').onclick = async () => {
 $('verifyCodeBtn').onclick = async () => {
   $('verifyCodeBtn').disabled = true;
   try { await verifyCode(); } catch (e) { toast(e.message, 'err'); } finally { $('verifyCodeBtn').disabled = false; }
+};
+
+$('metricsBtn').onclick = async () => {
+  $('metricsBtn').disabled = true;
+  try { await loadMetrics(); toast('指标已刷新', 'ok'); } catch (e) { toast(e.message, 'err'); } finally { $('metricsBtn').disabled = false; }
+};
+$('logBtn').onclick = async () => {
+  $('logBtn').disabled = true;
+  try { await loadLogs(); } catch (e) { toast(e.message, 'err'); } finally { $('logBtn').disabled = false; }
+};
+// Channel filter buttons. aria-pressed is the source of truth so the styling
+// and the state cannot drift apart.
+for (const b of document.querySelectorAll('.logch')) {
+  b.onclick = async () => {
+    logChannel = b.dataset.ch || '';
+    for (const o of document.querySelectorAll('.logch')) {
+      o.setAttribute('aria-pressed', String(o === b));
+    }
+    try { await loadLogs(); } catch (e) { toast(e.message, 'err'); }
+  };
+}
+$('queryBtn').onclick = async () => {
+  $('queryBtn').disabled = true;
+  try { await loadArchive(); } catch (e) { toast(e.message, 'err'); } finally { $('queryBtn').disabled = false; }
 };
 
 for (const tab of document.querySelectorAll('[role="tab"]')) {

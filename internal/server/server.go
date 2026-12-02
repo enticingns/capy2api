@@ -12,6 +12,7 @@ import (
 	"capy2api/internal/capyauth"
 	"capy2api/internal/config"
 	"capy2api/internal/pool"
+	"capy2api/internal/reqlog"
 	"capy2api/internal/upstream"
 )
 
@@ -32,6 +33,9 @@ type Server struct {
 	ads    []upstream.FreeModel
 	adsAt  time.Time
 	adsErr error
+
+	// reqLog collects per-request metrics. Optional: nil disables tracing.
+	reqLog *reqlog.Recorder
 }
 
 // New builds a Server.
@@ -45,6 +49,9 @@ func New(cfg *config.Config, p *pool.Pool, auth *capyauth.Manager, client *upstr
 	}
 }
 
+// SetRequestLog attaches the request recorder. Must be called before Routes.
+func (s *Server) SetRequestLog(r *reqlog.Recorder) { s.reqLog = r }
+
 // Routes registers handlers on mux.
 func (s *Server) Routes(mux *http.ServeMux) {
 	// Someone who opens the bare hostname should land somewhere useful rather
@@ -52,7 +59,7 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/panel/", http.StatusFound)
 	})
-	mux.HandleFunc("POST /v1/chat/completions", s.handleChat)
+	mux.HandleFunc("POST /v1/chat/completions", s.recordChatRequest(s.handleChat))
 	mux.HandleFunc("GET /v1/models", s.handleModels)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
 	mux.HandleFunc("GET /status", s.handleStatus)

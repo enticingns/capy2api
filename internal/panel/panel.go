@@ -12,6 +12,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"capy2api/internal/devicetunnel"
 	"capy2api/internal/pool"
 	"capy2api/internal/publicapi"
+	"capy2api/internal/reqlog"
 	"capy2api/internal/store"
 	"capy2api/internal/upstream"
 )
@@ -47,6 +49,10 @@ type Deps struct {
 	// Tunnels reports and manages the per-account device tunnels. Optional:
 	// nil means the feature is off and the panel hides it.
 	Tunnels *devicetunnel.Manager
+	// Logs is the in-memory log ring. Optional; nil hides the log view.
+	Logs *Ring
+	// RequestLog holds per-request metrics and the optional archive.
+	RequestLog *reqlog.Recorder
 }
 
 // Panel handles /panel/*.
@@ -82,6 +88,12 @@ func (p *Panel) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /panel/api/accounts/{uid}/test", p.guard(p.testAccount))
 	mux.HandleFunc("POST /panel/api/accounts/{uid}/device/enroll", p.guard(p.deviceEnroll))
 	mux.HandleFunc("POST /panel/api/accounts/{uid}/remove", p.guard(p.removeAccount))
+
+	// Logs: the in-memory ring answers "what just happened"; the request log
+	// answers "how is it behaving" with counters and an optional archive.
+	mux.HandleFunc("GET /panel/api/logs", p.guard(p.logs))
+	mux.HandleFunc("GET /panel/api/request_metrics", p.guard(p.requestMetrics))
+	mux.HandleFunc("GET /panel/api/request_logs", p.guard(p.requestLogs))
 }
 
 // guard enforces the bearer key with a constant-time comparison.
@@ -744,6 +756,121 @@ func (p *Panel) deviceEnroll(w http.ResponseWriter, r *http.Request) {
 		"tunnel_started": tunnelStarted,
 		"note":           "设备已注册；若已开启 device_tunnel，网关会立刻建立隧道使其上线",
 	})
+}
+
+// ---- logs -------------------------------------------------------------------
+
+// logs returns buffered log lines, optionally filtered to one channel.
+//
+// Query: ch=chat|tunnel|sys, limit (default 200, max 1000). Newest last, so a
+// client can append rather than reverse.
+func (p *Panel) logs(w http.ResponseWriter, r *http.Request) {
+	if p.d.Logs == nil {
+		fail(w, http.StatusNotImplemented, "logs_unavailable", "log ring is not configured")
+		return
+	}
+	limit := 200
+	if v := r.URL.Query().Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	if limit > 1000 {
+		limit = 1000
+	}
+	entries := p.d.Logs.SnapshotChannel(r.URL.Query().Get("ch"))
+	if len(entries) > limit {
+		entries = entries[len(entries)-limit:]
+	}
+	if entries == nil {
+		// Marshals to [] rather than null; clients should not have to treat
+		// "no lines yet" as a different shape from "no matching lines".
+		entries = []LogEntry{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries": entries,
+		"dropped": p.d.Logs.Dropped(),
+	})
+}
+
+// requestMetrics returns process-wide counters plus the recent request ring.
+func (p *Panel) requestMetrics(w http.ResponseWriter, r *http.Request) {
+	if p.d.RequestLog == nil {
+		fail(w, http.StatusNotImplemented, "metrics_unavailable", "request log is not configured")
+		return
+	}
+	writeJSON(w, http.StatusOK, p.d.RequestLog.Snapshot())
+}
+
+// requestLogs reads archived requests, newest first.
+//
+// Query: limit, outcome, account, model, client_ip, user_agent, from, to.
+// String filters match by case-insensitive substring; from/to accept unix
+// seconds or RFC3339.
+func (p *Panel) requestLogs(w http.ResponseWriter, r *http.Request) {
+	if p.d.RequestLog == nil {
+		fail(w, http.StatusNotImplemented, "archive_unavailable", "request log is not configured")
+		return
+	}
+	q := r.URL.Query()
+	limit := 200
+	if v := q.Get("limit"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	from, err := parseTimeParam(q.Get("from"))
+	if err != nil {
+		fail(w, http.StatusBadRequest, "invalid_from", err.Error())
+		return
+	}
+	to, err := parseTimeParam(q.Get("to"))
+	if err != nil {
+		fail(w, http.StatusBadRequest, "invalid_to", err.Error())
+		return
+	}
+	events, err := p.d.RequestLog.ReadArchive(limit, reqlog.Filter{
+		Outcome:   q.Get("outcome"),
+		Account:   q.Get("account"),
+		Model:     q.Get("model"),
+		ClientIP:  q.Get("client_ip"),
+		UserAgent: q.Get("user_agent"),
+		From:      from,
+		To:        to,
+	})
+	if err != nil {
+		// An unconfigured archive is a legitimate state, not a failure: report
+		// it as an empty result so the panel renders instead of erroring.
+		if errors.Is(err, reqlog.ErrArchiveDisabled) {
+			writeJSON(w, http.StatusOK, map[string]any{
+				"entries": []any{},
+				"enabled": false,
+			})
+			return
+		}
+		fail(w, http.StatusInternalServerError, "read_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"entries": events,
+		"enabled": true,
+	})
+}
+
+// parseTimeParam accepts unix seconds or RFC3339; empty means unset.
+func parseTimeParam(v string) (time.Time, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return time.Time{}, nil
+	}
+	if n, err := strconv.ParseInt(v, 10, 64); err == nil {
+		return time.Unix(n, 0), nil
+	}
+	t, err := time.Parse(time.RFC3339, v)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("expected unix seconds or RFC3339, got %q", v)
+	}
+	return t, nil
 }
 
 // ---- config -----------------------------------------------------------------

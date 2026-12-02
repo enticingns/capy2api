@@ -46,5 +46,18 @@
     "allow": [],
     "hidden": [],
     "allow_unknown": false
+  },
+
+  "log": {
+    "archive": false,
+    "retention_days": 7,
+    "max_mb": 64
+  },
+
+  "device_tunnel": {
+    "enabled": false,
+    "allow_bash": false,
+    "worktree_base": "",
+    "randomize_name": true
   }
 }

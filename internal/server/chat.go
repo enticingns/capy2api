@@ -74,22 +74,35 @@ type chatSession struct {
 
 // handleChat is the main translation path.
 func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
+	tr := traceFrom(r.Context())
 	if !s.authorize(r) {
+		if tr != nil {
+			tr.setError("invalid_api_key")
+		}
 		writeErr(w, http.StatusUnauthorized, "invalid_api_key", "invalid api key")
 		return
 	}
 	body, err := io.ReadAll(io.LimitReader(r.Body, 32<<20))
 	if err != nil {
+		if tr != nil {
+			tr.setError("invalid_request")
+		}
 		writeErr(w, http.StatusBadRequest, "invalid_request", "read body: "+err.Error())
 		return
 	}
 	var req chatRequest
 	if err := json.Unmarshal(body, &req); err != nil {
+		if tr != nil {
+			tr.setError("invalid_request")
+		}
 		writeErr(w, http.StatusBadRequest, "invalid_request", "parse body: "+err.Error())
 		return
 	}
 	prompt := lastUserText(req.Messages)
 	if strings.TrimSpace(prompt) == "" {
+		if tr != nil {
+			tr.setError("invalid_request")
+		}
 		writeErr(w, http.StatusBadRequest, "invalid_request", "no user message")
 		return
 	}
@@ -97,7 +110,13 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	if model == "" {
 		model = s.cfg.Upstream.DefaultModel
 	}
+	if tr != nil {
+		tr.setModel(model, req.Stream)
+	}
 	if !s.modelAllowed(r.Context(), model) {
+		if tr != nil {
+			tr.setError("model_not_allowed")
+		}
 		log.Printf("chat: rejected disallowed model %q", model)
 		writeErr(w, http.StatusForbidden, "model_not_allowed",
 			fmt.Sprintf("model %q is not served by this gateway; it only proxies the ad-supported free models", model))
@@ -436,6 +455,7 @@ func (s *Server) runWithRotation(ctx context.Context, key, prompt, model string,
 		}
 		uid := l.Acc.UID
 		emitted := 0
+		noteAccount(ctx, uid, attempt+1)
 
 		err = s.runExchange(ctx, l, key, prompt, model, func(text string) error {
 			emitted++
