@@ -318,7 +318,7 @@ func promptKey(msgs []chatMessage) string {
 //   - a message_user block with state=final  -> that is the answer
 //   - jam status becomes idle after the agent has produced events
 //   - jam status becomes failed  -> surface the error
-func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req *chatRequest, model string, emit func(text string) error) error {
+func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req *chatRequest, model, overridePrompt string, emit func(text string) error) error {
 	acc := l.Acc
 	jwt, err := s.auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
 	if err != nil {
@@ -333,7 +333,13 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	sess := s.sess.get(key)
 	if sess != nil && sess.jamID != "" && sess.uid == acc.UID {
 		jamID = sess.jamID
-		if err := s.client.SendMessage(ctx, jwt, org, jamID, latestTurn(req.Messages, s.directive()), model, upstream.DeliveryQueue); err != nil {
+		msg := latestTurn(req.Messages, s.directive())
+		if overridePrompt != "" {
+			// A recovery attempt replaces the message so the model is told what
+			// went wrong with the previous turn rather than asked again.
+			msg = overridePrompt
+		}
+		if err := s.client.SendMessage(ctx, jwt, org, jamID, msg, model, upstream.DeliveryQueue); err != nil {
 			return err
 		}
 	} else {
@@ -375,6 +381,17 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	seen := map[string]bool{}
 	sawAssistant := false
 	iter := 0
+	// Track how much text this turn produced, and keep the last assistant
+	// payload. When a turn ends with assistant events but no text, the payload
+	// is the only way to tell why: the model spent it on tool calls, which this
+	// gateway does not proxy.
+	emitted := 0
+	emitOnce := emit
+	emit = func(text string) error {
+		emitted++
+		return emitOnce(text)
+	}
+	var lastAssistant []byte
 
 	// Cross-event dedup for the two answer channels.
 	//
@@ -384,6 +401,17 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	// flushed if message_user never speaks during the turn.
 	var proseBuf strings.Builder
 	usedMessageUser := false
+
+	// finish ends the turn. When it produced no text but the agent did speak,
+	// the payload is the only record of why: the usual reason is that the turn
+	// went into tool calls, which this gateway does not proxy.
+	finish := func() error {
+		if emitted == 0 && len(lastAssistant) > 0 {
+			log.Printf("chat: jam=%s ended with no text; last assistant payload: %.500s",
+				jamID, lastAssistant)
+		}
+		return s.flushProse(&proseBuf, usedMessageUser, emit)
+	}
 
 	for {
 		iter++
@@ -407,6 +435,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			case "assistant":
 				var p upstream.AssistantPayload
 				_ = json.Unmarshal(ev.Payload, &p)
+				lastAssistant = ev.Payload
 				if p.Actor.Type != "agent" {
 					continue
 				}
@@ -446,7 +475,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				_ = json.Unmarshal(ev.Payload, &cp)
 				if cp.Command.Type == "stop" {
 					log.Printf("chat: jam=%s stopped by control event", jamID)
-					return s.flushProse(&proseBuf, usedMessageUser, emit)
+					return finish()
 				}
 			}
 		}
@@ -467,7 +496,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			switch status {
 			case upstream.JamFailed:
 				if sawAssistant {
-					return s.flushProse(&proseBuf, usedMessageUser, emit)
+					return finish()
 				}
 				return fmt.Errorf("capy run failed (status=%s)", status)
 			case upstream.JamIdle:
@@ -476,14 +505,14 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				// completion once the agent has produced something.
 				if sawAssistant {
 					log.Printf("chat: jam=%s finished (idle after %d polls)", jamID, iter)
-					return s.flushProse(&proseBuf, usedMessageUser, emit)
+					return finish()
 				}
 			}
 		}
 
 		if time.Now().After(deadline) {
 			if sawAssistant {
-				return s.flushProse(&proseBuf, usedMessageUser, emit)
+				return finish()
 			}
 			return errors.New("capy turn timed out with no output")
 		}
@@ -583,6 +612,20 @@ func retryableUpstream(err error) bool {
 	return false
 }
 
+// errEmptyTurn means the upstream finished a turn without any assistant text.
+var errEmptyTurn = errors.New("the model completed the turn without producing text")
+
+// emptyTurnRecovery is sent to the same thread when a turn ends with no text.
+//
+// Capy's models act on the device. A turn spent on tool calls ends with no
+// assistant text, which a caller can only read as an empty answer. Asking once
+// more, with the failure named, usually produces the text: measured against an
+// agent-style system prompt, the recovery turn answered where the first did
+// not.
+const emptyTurnRecovery = "Your previous turn produced no text at all. " +
+	"Reply now with a plain-text answer to the last question. " +
+	"Do not use any tools, do not run commands, do not read or write files."
+
 // runWithRotation runs one exchange, moving to another account when the attempt
 // fails for a reason that a different account could avoid.
 //
@@ -610,10 +653,26 @@ func (s *Server) runWithRotation(ctx context.Context, key string, req *chatReque
 		emitted := 0
 		noteAccount(ctx, uid, attempt+1)
 
-		err = s.runExchange(ctx, l, key, req, model, func(text string) error {
+		err = s.runExchange(ctx, l, key, req, model, "", func(text string) error {
 			emitted++
 			return emit(text)
 		})
+
+		// One recovery attempt before giving up: an empty turn is usually the
+		// model spending the turn on tools, and saying so plainly often works.
+		if err == nil && emitted == 0 && ctx.Err() == nil {
+			log.Printf("chat: account %s produced no text; asking again", uid)
+			recovered := 0
+			err = s.runExchange(ctx, l, key, req, model, emptyTurnRecovery, func(text string) error {
+				recovered++
+				emitted++
+				return emit(text)
+			})
+			if err == nil && recovered == 0 {
+				err = errEmptyTurn
+			}
+		}
+
 		l.NoteResult(err)
 		// An offline device is a persistent condition, so mark it as such
 		// rather than letting the generic three-strikes breaker discover it one
