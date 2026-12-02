@@ -628,19 +628,23 @@ func (s *Server) blockingChat(w http.ResponseWriter, r *http.Request, req *chatR
 		log.Printf("chat: jam exchange failed (key=%q model=%q): %v", key, model, err)
 	}
 	if err != nil && sb.Len() == 0 {
-		// A deadline is the caller's budget expiring, not an upstream fault;
-		// say so, because the remedy is different (retry with a shorter prompt
-		// or raise the timeout, rather than investigating the upstream).
+		// Status codes here are chosen partly for what survives a proxy.
+		//
+		// Cloudflare replaces an origin 502 or 504 with its own error page,
+		// discarding the body: measured, cfOrigin reported the origin's 5.1s
+		// response and the client still received "error code: 504". A caller
+		// then cannot tell a timeout from an upstream fault. 408 and 503 are
+		// equally accurate for these two cases and pass through intact.
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
 			if tr := traceFrom(r.Context()); tr != nil {
 				tr.setError("request_timeout")
 			}
-			writeErr(w, http.StatusGatewayTimeout, "request_timeout",
+			writeErr(w, http.StatusRequestTimeout, "request_timeout",
 				fmt.Sprintf("no answer within %s; raise upstream.request_timeout or shorten the prompt",
 					s.cfg.Upstream.RequestTimeout.Std()))
 			return
 		}
-		writeErr(w, http.StatusBadGateway, "upstream_error", err.Error())
+		writeErr(w, http.StatusServiceUnavailable, "upstream_error", err.Error())
 		return
 	}
 	// A completed turn with no text is a failure, not an answer.
@@ -654,7 +658,7 @@ func (s *Server) blockingChat(w http.ResponseWriter, r *http.Request, req *chatR
 			tr.setError("upstream_empty")
 		}
 		log.Printf("chat: turn produced no text (key=%q model=%q)", key, model)
-		writeErr(w, http.StatusBadGateway, "upstream_empty",
+		writeErr(w, http.StatusServiceUnavailable, "upstream_empty",
 			"the model completed the turn without producing text; this usually means it spent the turn on tool calls that this gateway does not proxy")
 		return
 	}
