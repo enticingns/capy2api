@@ -179,12 +179,30 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 		if len(a.OrgIDs) == 0 {
 			v.Warnings = append(v.Warnings, "no organization bound")
 		}
+		// A live tunnel is the authority on connectivity; the cached flag is
+		// only the last observation by a "test", and goes stale as soon as the
+		// device connects or disconnects. Settle it before judging warnings,
+		// otherwise an online account keeps a stale "offline" complaint.
+		tunnelKnown := false
+		if p.d.Tunnels != nil && a.DeviceToken != "" {
+			online, terr, enabled := p.d.Tunnels.Status(a.UID)
+			if enabled {
+				v.DeviceOnline = online
+				tunnelKnown = true
+				if terr != "" && !online {
+					v.Warnings = append(v.Warnings, "tunnel: "+terr)
+				}
+			}
+		}
 		if a.DeviceID == "" {
 			v.Warnings = append(v.Warnings, "no device id: thread creation will fail")
-		} else if !a.DeviceOnline && !a.DeviceCheckedAt.IsZero() {
-			// Only warn once we have actually observed the device, so a fresh
-			// account is not flagged before its first check.
-			v.Warnings = append(v.Warnings, "device offline: no client connected to the Capy device tunnel")
+		} else if !v.DeviceOnline {
+			// Judge from the effective value, and only once something has
+			// actually observed the device, so a fresh account is not flagged
+			// before its first check.
+			if tunnelKnown || !a.DeviceCheckedAt.IsZero() {
+				v.Warnings = append(v.Warnings, "device offline: nothing is connected to the Capy device tunnel")
+			}
 		}
 		if e := p.d.Pool.Get(a.UID); e != nil {
 			v.Healthy = e.Healthy()
@@ -192,17 +210,6 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 			v.Fails = e.Fails()
 			v.LastError = e.LastError()
 			v.LastUsed = e.LastUsed()
-		}
-		// A live tunnel is the authority on connectivity; the cached flag is
-		// only the last observation and goes stale the moment a process exits.
-		if p.d.Tunnels != nil {
-			online, terr, enabled := p.d.Tunnels.Status(a.UID)
-			if enabled && a.DeviceToken != "" {
-				v.DeviceOnline = online
-				if terr != "" && !online {
-					v.Warnings = append(v.Warnings, "tunnel: "+terr)
-				}
-			}
 		}
 		views = append(views, v)
 	}
