@@ -65,6 +65,118 @@ func lastUserText(msgs []chatMessage) string {
 	return ""
 }
 
+// maxPromptChars bounds what we forward upstream.
+//
+// An agent client sends a long system prompt plus its whole conversation on
+// every turn. Capy's jam API takes one message, so all of it has to be folded
+// into a single string; without a cap a long session would eventually exceed
+// whatever the upstream accepts and fail in a way that looks like a model
+// problem. The tail is what matters, so the head is dropped.
+const maxPromptChars = 32000
+
+// plainTextInstruction is prepended when Upstream.PlainTextDirective is on.
+//
+// Capy's models run as agents on the device. This gateway forwards text only,
+// so anything the agent does with its tools is invisible to the caller: the
+// turn just takes longer and sometimes ends with no text at all. Telling the
+// model to answer directly turns a 68-second tool loop into a 14-second answer
+// for the same prompt.
+const plainTextInstruction = "Answer in text only. Do not call tools, run commands, " +
+	"or read or write files. If you need more information to answer, say what you need " +
+	"instead of trying to fetch it."
+
+// directive returns the instruction to prepend, or "" when disabled.
+func (s *Server) directive() string {
+	if s.cfg.Upstream.PlainTextDirective {
+		return plainTextInstruction
+	}
+	return ""
+}
+
+// systemText joins every system message, which is where an agent client puts
+// its instructions.
+//
+// These used to be dropped entirely: only the last user message reached Capy,
+// so the model never saw the rules it was being asked to follow and answered
+// as a general assistant. That is the difference between "the model ignored my
+// instructions" and "the instructions were never sent".
+func systemText(msgs []chatMessage) string {
+	var parts []string
+	for _, m := range msgs {
+		if m.Role != "system" && m.Role != "developer" {
+			continue
+		}
+		if s := strings.TrimSpace(textContent(m.Content)); s != "" {
+			parts = append(parts, s)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// transcriptFor renders the whole conversation into the single message a fresh
+// Capy thread starts from.
+//
+// A new thread has no memory, so dropping the history would make a client that
+// resends its conversation lose everything before the last user message.
+func transcriptFor(msgs []chatMessage, directive string) string {
+	var b strings.Builder
+	if directive != "" {
+		b.WriteString(directive)
+		b.WriteString("\n\n")
+	}
+	for _, m := range msgs {
+		body := strings.TrimSpace(textContent(m.Content))
+		if body == "" {
+			continue
+		}
+		switch m.Role {
+		case "system", "developer":
+			b.WriteString("System: ")
+		case "assistant":
+			b.WriteString("Assistant: ")
+		case "user":
+			b.WriteString("User: ")
+		default:
+			// Tool results and anything unrecognised still carry information;
+			// label them rather than silently discarding the turn.
+			b.WriteString(m.Role + ": ")
+		}
+		b.WriteString(body)
+		b.WriteString("\n\n")
+	}
+	return clampPrompt(strings.TrimSpace(b.String()))
+}
+
+// latestTurn renders the system prompt plus the newest user message, for a
+// thread that already remembers the earlier turns.
+//
+// Resending the full history here would duplicate context the thread already
+// has: more tokens, and a model that reads the conversation twice.
+func latestTurn(msgs []chatMessage, directive string) string {
+	last := strings.TrimSpace(lastUserText(msgs))
+	sys := systemText(msgs)
+	var parts []string
+	for _, p := range []string{directive, sys, last} {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	return clampPrompt(strings.Join(parts, "\n\n"))
+}
+
+// clampPrompt keeps the tail of an over-long prompt.
+func clampPrompt(s string) string {
+	if len(s) <= maxPromptChars {
+		return s
+	}
+	cut := len(s) - maxPromptChars
+	// Do not start mid-rune.
+	for cut < len(s) && (s[cut]&0xC0) == 0x80 {
+		cut++
+	}
+	return "…(earlier context truncated)\n\n" + s[cut:]
+}
+
 // chatSession binds a chat key to a Capy jam for stickiness.
 type chatSession struct {
 	jamID string
@@ -127,11 +239,22 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		key = promptKey(req.Messages)
 	}
 
+	// Bound the whole completion from the caller's point of view. A turn that
+	// stops making progress upstream would otherwise hold the connection until
+	// the upstream budget runs out, long after any client has given up.
+	ctx := r.Context()
+	if d := s.cfg.Upstream.RequestTimeout.Std(); d > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+		r = r.WithContext(ctx)
+	}
+
 	if req.Stream {
-		s.streamChat(w, r, &req, prompt, model, key)
+		s.streamChat(w, r, &req, model, key)
 		return
 	}
-	s.blockingChat(w, r, &req, prompt, model, key)
+	s.blockingChat(w, r, &req, model, key)
 }
 
 // promptKey derives a stable stickiness key from the earliest user message, so
@@ -154,6 +277,11 @@ func promptKey(msgs []chatMessage) string {
 
 // runExchange delivers the prompt to Capy and forwards assistant text.
 //
+// The prompt is built here rather than by the caller because what to send
+// depends on whether this reuses an existing Capy thread: a new thread has no
+// memory of its own, so it needs the whole conversation; a reused one already
+// has the earlier turns.
+//
 // Flow:
 //  1. resolve a session JWT (Clerk cookie+Origin exchange)
 //  2. reuse the sticky jam when we have one, otherwise create a new jam whose
@@ -171,7 +299,7 @@ func promptKey(msgs []chatMessage) string {
 //   - a message_user block with state=final  -> that is the answer
 //   - jam status becomes idle after the agent has produced events
 //   - jam status becomes failed  -> surface the error
-func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key, prompt, model string, emit func(text string) error) error {
+func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req *chatRequest, model string, emit func(text string) error) error {
 	acc := l.Acc
 	jwt, err := s.auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
 	if err != nil {
@@ -186,11 +314,11 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key, prompt, mo
 	sess := s.sess.get(key)
 	if sess != nil && sess.jamID != "" && sess.uid == acc.UID {
 		jamID = sess.jamID
-		if err := s.client.SendMessage(ctx, jwt, org, jamID, prompt, model, upstream.DeliveryQueue); err != nil {
+		if err := s.client.SendMessage(ctx, jwt, org, jamID, latestTurn(req.Messages, s.directive()), model, upstream.DeliveryQueue); err != nil {
 			return err
 		}
 	} else {
-		jam, err := s.client.CreateJam(ctx, jwt, org, acc.DeviceID, prompt, model)
+		jam, err := s.client.CreateJam(ctx, jwt, org, acc.DeviceID, transcriptFor(req.Messages, s.directive()), model)
 		if err != nil {
 			return err
 		}
@@ -436,7 +564,7 @@ func retryableUpstream(err error) bool {
 // It returns how many times emit was called. Once anything has been emitted the
 // answer is already on the wire, so a retry would duplicate text; in that case
 // the error is returned as-is and the caller keeps the partial answer.
-func (s *Server) runWithRotation(ctx context.Context, key, prompt, model string, emit func(string) error) (int, error) {
+func (s *Server) runWithRotation(ctx context.Context, key string, req *chatRequest, model string, emit func(string) error) (int, error) {
 	tries := s.cfg.Upstream.MaxRotate
 	if tries <= 0 {
 		tries = 1
@@ -457,7 +585,7 @@ func (s *Server) runWithRotation(ctx context.Context, key, prompt, model string,
 		emitted := 0
 		noteAccount(ctx, uid, attempt+1)
 
-		err = s.runExchange(ctx, l, key, prompt, model, func(text string) error {
+		err = s.runExchange(ctx, l, key, req, model, func(text string) error {
 			emitted++
 			return emit(text)
 		})
@@ -490,9 +618,9 @@ func (s *Server) flushProse(buf *strings.Builder, usedMessageUser bool, emit fun
 }
 
 // blockingChat aggregates the stream into a single non-streaming response.
-func (s *Server) blockingChat(w http.ResponseWriter, r *http.Request, req *chatRequest, prompt, model, key string) {
+func (s *Server) blockingChat(w http.ResponseWriter, r *http.Request, req *chatRequest, model, key string) {
 	var sb strings.Builder
-	_, err := s.runWithRotation(r.Context(), key, prompt, model, func(text string) error {
+	_, err := s.runWithRotation(r.Context(), key, req, model, func(text string) error {
 		sb.WriteString(text)
 		return nil
 	})
@@ -500,7 +628,34 @@ func (s *Server) blockingChat(w http.ResponseWriter, r *http.Request, req *chatR
 		log.Printf("chat: jam exchange failed (key=%q model=%q): %v", key, model, err)
 	}
 	if err != nil && sb.Len() == 0 {
+		// A deadline is the caller's budget expiring, not an upstream fault;
+		// say so, because the remedy is different (retry with a shorter prompt
+		// or raise the timeout, rather than investigating the upstream).
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(r.Context().Err(), context.DeadlineExceeded) {
+			if tr := traceFrom(r.Context()); tr != nil {
+				tr.setError("request_timeout")
+			}
+			writeErr(w, http.StatusGatewayTimeout, "request_timeout",
+				fmt.Sprintf("no answer within %s; raise upstream.request_timeout or shorten the prompt",
+					s.cfg.Upstream.RequestTimeout.Std()))
+			return
+		}
 		writeErr(w, http.StatusBadGateway, "upstream_error", err.Error())
+		return
+	}
+	// A completed turn with no text is a failure, not an answer.
+	//
+	// Capy's models are agents: when a turn ends after only tool activity there
+	// is no assistant text to return. Reporting that as 200 with an empty
+	// string makes the client believe the model answered with nothing, which is
+	// worse than an error it can retry or fall back from.
+	if sb.Len() == 0 {
+		if tr := traceFrom(r.Context()); tr != nil {
+			tr.setError("upstream_empty")
+		}
+		log.Printf("chat: turn produced no text (key=%q model=%q)", key, model)
+		writeErr(w, http.StatusBadGateway, "upstream_empty",
+			"the model completed the turn without producing text; this usually means it spent the turn on tool calls that this gateway does not proxy")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
@@ -522,7 +677,7 @@ func (s *Server) blockingChat(w http.ResponseWriter, r *http.Request, req *chatR
 }
 
 // streamChat emits OpenAI chunk frames as assistant text arrives.
-func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *chatRequest, prompt, model, key string) {
+func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *chatRequest, model, key string) {
 	flusher, canFlush := w.(http.Flusher)
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -573,13 +728,32 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *chatReq
 		}},
 	})
 
-	_, exErr := s.runWithRotation(r.Context(), key, prompt, model, func(text string) error {
+	emitted := 0
+	_, exErr := s.runWithRotation(r.Context(), key, req, model, func(text string) error {
+		emitted++
 		t := text
 		chunk(&t, nil)
 		return nil
 	})
 	if exErr != nil {
 		log.Printf("chat stream: jam exchange failed (key=%q model=%q): %v", key, model, exErr)
+	}
+	// Same rule as the blocking path: a turn with no text is a failure. Emit it
+	// as an error object inside the stream so the client sees the reason instead
+	// of a well-formed answer that happens to be empty.
+	if emitted == 0 {
+		code := "upstream_empty"
+		msg := "the model completed the turn without producing text"
+		if exErr != nil {
+			code = "upstream_error"
+			msg = exErr.Error()
+		}
+		if tr := traceFrom(r.Context()); tr != nil {
+			tr.setError(code)
+		}
+		send(map[string]any{
+			"error": map[string]string{"code": code, "message": msg},
+		})
 	}
 	stop := "stop"
 	chunk(nil, &stop)

@@ -38,7 +38,9 @@
     "default_delivery": "queue",
     "max_rotate": 3,
     "poll_interval": "1200ms",
-    "turn_timeout": "10m"
+    "turn_timeout": "10m",
+    "request_timeout": "180s",
+    "plain_text_directive": true
   },
 
   "models": {

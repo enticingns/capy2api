@@ -78,6 +78,23 @@ type Config struct {
 		PollInterval Duration `json:"poll_interval"`
 		// TurnTimeout bounds how long one chat completion may take end to end.
 		TurnTimeout Duration `json:"turn_timeout"`
+		// RequestTimeout bounds one HTTP completion from the client's side.
+		//
+		// TurnTimeout is the upstream's budget; this one is what the caller
+		// waits. Without it a stuck turn leaves the client hanging for minutes
+		// before the upstream gives up, and the client has usually timed out on
+		// its own by then, so the error is never seen. Failing first with 504
+		// and a readable message is more useful than a silent hang.
+		RequestTimeout Duration `json:"request_timeout"`
+		// PlainTextDirective prepends an instruction telling the model to answer
+		// in text without using its own tools.
+		//
+		// Capy's models are agents that act on the device. This gateway only
+		// returns text, so a turn spent on tool calls produces either a long
+		// apology or nothing at all: measured, the same prompt took 68s with
+		// tool attempts and 14s without. The directive is on by default because
+		// the actions are invisible to the caller either way.
+		PlainTextDirective bool `json:"plain_text_directive"`
 	} `json:"upstream"`
 
 	Models struct {
@@ -168,6 +185,12 @@ func Defaults() *Config {
 	c.Upstream.HeaderTimeout = Duration(30 * time.Second)
 	c.Upstream.DefaultDelivery = "queue"
 	c.Upstream.MaxRotate = 3
+	// On by default: the gateway returns text only, so a turn spent on tool
+	// calls costs latency and yields nothing the caller can use.
+	c.Upstream.PlainTextDirective = true
+	// Shorter than the upstream turn budget so the caller gets a real error
+	// rather than a connection that dies with the client's own timeout.
+	c.Upstream.RequestTimeout = Duration(180 * time.Second)
 	c.Upstream.PollInterval = Duration(1200 * time.Millisecond)
 	c.Upstream.TurnTimeout = Duration(10 * time.Minute)
 	// This gateway exists to expose Capy's free tiers, so the restriction is on
