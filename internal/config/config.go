@@ -168,7 +168,8 @@ type Config struct {
 		CompactRotateTokens int `json:"compact_rotate_tokens,omitempty"`
 		// PrewarmJams keeps up to N blank jams per account/model ready so a
 		// fresh turn skips jam creation. 0 disables.
-		PrewarmJams int `json:"prewarm_jams,omitempty"`
+		PrewarmJams  int    `json:"prewarm_jams,omitempty"`
+		PrewarmModel string `json:"prewarm_model,omitempty"`
 	} `json:"upstream"`
 
 	Models struct {

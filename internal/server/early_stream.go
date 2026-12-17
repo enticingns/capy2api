@@ -2,9 +2,11 @@ package server
 
 import (
 	"context"
+	"encoding/json"
 	"log"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"capy2api/internal/realtime"
@@ -16,18 +18,20 @@ import (
 // stream (assistant frames normalized to deltas). Chunks can arrive in any
 // order and with different boundaries.
 //
-// Each source accumulates its own prefix of the answer. Whenever either
-// source's accumulated text extends past clientText (what has actually been
-// forwarded), only the unseen suffix is emitted. This lets one source lead,
+// Each source advances a byte offset through the shared delivered prefix.
+// Only unseen suffixes are emitted. This lets one source lead,
 // the other catch up, and overlapping chunks collapse without duplicates or
 // gaps.
 type earlyStream struct {
+	progress   atomic.Uint64
+	watch      atomic.Pointer[stallGuard]
 	mu         sync.Mutex
 	emit       func(string) error
 	reasoning  func(string) error
-	rtText     string
-	pubText    string
-	clientText string
+	rtBytes    int
+	pubBytes   int
+	clientText strings.Builder
+	finalReady chan struct{}
 	rtStop     bool
 	pubStop    bool
 	closed     bool
@@ -35,7 +39,7 @@ type earlyStream struct {
 }
 
 func newEarlyStream(emit func(string) error, reasoning func(string) error) *earlyStream {
-	return &earlyStream{emit: emit, reasoning: reasoning}
+	return &earlyStream{emit: emit, reasoning: reasoning, finalReady: make(chan struct{}, 1)}
 }
 
 func (e *earlyStream) writeLocked(text string) {
@@ -46,41 +50,31 @@ func (e *earlyStream) writeLocked(text string) {
 		e.err = err
 		return
 	}
-	e.clientText += text
+	e.clientText.WriteString(text)
 }
 
 func (e *earlyStream) appendLocked(source, chunk string) {
 	if chunk == "" || e.closed || e.err != nil {
 		return
 	}
-	var candidate string
+	// Each source already matched through its last offset. Compare only the
+	// overlapping bytes in this chunk; never rebuild or rescan the full reply.
+	offset, stopped := &e.pubBytes, &e.pubStop
 	if source == "rt" {
-		if e.rtStop {
-			return
-		}
-		e.rtText += chunk
-		candidate = e.rtText
-	} else {
-		if e.pubStop {
-			return
-		}
-		e.pubText += chunk
-		candidate = e.pubText
+		offset, stopped = &e.rtBytes, &e.rtStop
 	}
-	switch {
-	case strings.HasPrefix(candidate, e.clientText):
-		e.writeLocked(candidate[len(e.clientText):])
-	case strings.HasPrefix(e.clientText, candidate):
-		// This source is behind what was already delivered; wait for more.
-	default:
-		if source == "rt" {
-			e.rtStop = true
-		} else {
-			e.pubStop = true
-		}
-		log.Printf("chat: %s stream diverged from delivered text (%d vs %d bytes); ignoring that source",
-			source, len(candidate), len(e.clientText))
+	if *stopped {
+		return
 	}
+	delivered := e.clientText.String()
+	n := min(len(chunk), len(delivered)-*offset)
+	if chunk[:n] != delivered[*offset:*offset+n] {
+		*stopped = true
+		log.Printf("chat: %s stream diverged at offset %d", source, *offset)
+		return
+	}
+	*offset += len(chunk)
+	e.writeLocked(chunk[n:])
 }
 
 func (e *earlyStream) emitRealtime(chunk string) {
@@ -97,7 +91,7 @@ func (e *earlyStream) emitReasoning(text string) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.closed || e.err != nil || e.clientText != "" {
+	if e.closed || e.err != nil || e.clientText.Len() != 0 {
 		return
 	}
 	if err := e.reasoning(text); err != nil {
@@ -129,7 +123,7 @@ func (e *earlyStream) Err() error {
 func (e *earlyStream) RealtimeBytes() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return len(e.rtText)
+	return e.rtBytes
 }
 
 // feedRealtimeDelta forwards one realtime delta into the early stream and
@@ -138,7 +132,22 @@ func (e *earlyStream) RealtimeBytes() int {
 func feedRealtimeDelta(ctx context.Context, early *earlyStream, tracker *realtime.FinalTextTracker, d realtime.Delta) error {
 	reasoning := d.Type == "llm-event" && d.Event.Type == "reasoning-delta" && d.Event.Text != ""
 	chunk := tracker.Apply(d)
+	// Wake the authoritative poll on a terminal message, without accepting a
+	// tentative tool argument or skipping validation of the stored event.
+	if d.Type == "llm-event" && d.Event.Type == "tool-call" && d.Event.Name == "message_user" {
+		var v struct {
+			State string `json:"state"`
+		}
+		if json.Unmarshal(d.Event.Input, &v) == nil && (v.State == "final" || v.State == "needs_you") {
+			select {
+			case early.finalReady <- struct{}{}:
+			default:
+			}
+		}
+	}
 	if reasoning || chunk != "" {
+		early.progress.Add(1)
+		early.watch.Load().Touch()
 		if tr := traceFrom(ctx); tr != nil {
 			tr.markFirstFrame()
 		}
@@ -173,7 +182,7 @@ func (s *Server) runRealtimeEarly(ctx context.Context, acc *store.Account, jwt s
 		case <-ctx.Done():
 			return
 		}
-		subCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		subCtx, cancel := context.WithTimeout(ctx, 9*time.Second)
 		sub, err := hub.Subscribe(subCtx, jamID)
 		cancel()
 		if err != nil {

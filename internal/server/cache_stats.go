@@ -311,13 +311,12 @@ func (s *Server) collectTurnCache(acc *store.Account, jwt, org, jamID, key, reqI
 		}
 		outcome := s.recordCacheObs(uid, fresh, usage, cu, idleGapMs)
 		if cu != nil && cu.UsedTokens > 0 {
-			s.sess.updateCacheUsage(key, cu.UsedTokens, cu.BudgetTokens)
+			bound := s.sess.observeJam(key, jamID, cu.UsedTokens, cu.BudgetTokens, outcome.rotate)
 			if outcome.warn {
 				log.Printf("chat: context warning jam=%s used=%d budget=%d compactAt=%d (%d%%)",
 					jamID, cu.UsedTokens, cu.BudgetTokens, cu.CompactAtTokens, cu.UsedTokens*100/maxInt(1, cu.BudgetTokens))
 			}
-			if outcome.rotate {
-				s.sess.markRotate(key, "context_threshold")
+			if outcome.rotate && bound {
 				log.Printf("chat: context rotate scheduled jam=%s used=%d rotateAt=%d",
 					jamID, cu.UsedTokens, s.cfg.Upstream.CompactRotateTokens)
 			}

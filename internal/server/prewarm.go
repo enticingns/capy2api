@@ -2,7 +2,7 @@ package server
 
 import (
 	"context"
-	"encoding/json"
+
 	"log"
 	"time"
 
@@ -48,6 +48,9 @@ func (s *Server) takePrewarm(acc *store.Account, org, model string) *prewarmJam 
 // ensurePrewarm keeps up to PrewarmJams ready jams for the key. Creation runs
 // asynchronously so the request path never waits for it.
 func (s *Server) ensurePrewarm(acc *store.Account, jwt, org, model string) {
+	if only := s.cfg.Upstream.PrewarmModel; only != "" && model != only {
+		return
+	}
 	max := s.cfg.Upstream.PrewarmJams
 	if max <= 0 || acc == nil || jwt == "" || org == "" || model == "" {
 		return
@@ -87,7 +90,7 @@ func (s *Server) createPrewarm(acc *store.Account, jwt, org, model, key string) 
 		delete(s.pwCreating, key)
 		s.pwMu.Unlock()
 	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 42*time.Second)
 	defer cancel()
 
 	jam, err := s.client.CreateJam(ctx, jwt, org, acc.DeviceID, "", model, "capy2api prewarm")
@@ -100,7 +103,7 @@ func (s *Server) createPrewarm(acc *store.Account, jwt, org, model, key string) 
 	// before exposing it to real traffic.
 	ready := false
 	finalCursor := ""
-	deadline := started.Add(12 * time.Second)
+	deadline := started.Add(38 * time.Second)
 	for time.Now().Before(deadline) {
 		if time.Since(started) < 1500*time.Millisecond {
 			if !sleepCtx(ctx, 300*time.Millisecond) {
@@ -114,7 +117,7 @@ func (s *Server) createPrewarm(acc *store.Account, jwt, org, model, key string) 
 				log.Printf("prewarm: jam %s failed during warm-up", jam.ID)
 				return
 			}
-			if st.Status == "idle" || st.RunStatus == "idle" {
+			if (st.Status == "idle" || st.RunStatus == "idle") && st.RunStatus != "running" {
 				// Idle alone is not enough: the jam can report idle before
 				// Capy starts the automatic assistant turn. Only expose it
 				// after that final assistant message exists, otherwise the
@@ -127,7 +130,7 @@ func (s *Server) createPrewarm(acc *store.Account, jwt, org, model, key string) 
 				}
 			}
 		}
-		if !sleepCtx(ctx, 400*time.Millisecond) {
+		if !sleepCtx(ctx, 1100*time.Millisecond) {
 			return
 		}
 	}
@@ -181,15 +184,14 @@ func (s *Server) prewarmReadyCursor(ctx context.Context, jwt, org, jamID string)
 		if ev.ID > latest {
 			latest = ev.ID
 		}
-		if ev.Kind != "assistant" {
-			continue
+		if ev.Kind == "error" {
+			return "", false
 		}
-		var p upstream.AssistantPayload
-		if json.Unmarshal(ev.Payload, &p) == nil && upstream.IsFinalMessage(ev.Payload) {
-			final = true
+		if ev.Kind == "assistant" {
+			final = upstream.IsFinalMessage(ev.Payload)
 		}
 	}
-	return latest, final
+	return latest, final && latest != ""
 }
 
 // prewarmReadyCount reports how many ready jams are cached across keys.

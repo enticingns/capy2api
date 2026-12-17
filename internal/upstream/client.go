@@ -577,18 +577,57 @@ type DeviceTarget struct {
 	Workspace map[string]any `json:"workspace"`
 }
 
-// CreateJam opens a thread and posts its first message.
-//
-// deviceID may be empty, in which case the request omits the device binding and
-// Capy decides where to run it (cloud machine). Pass the account's own device
-// id to run on the machine the account is logged into, which is what the
-// desktop client does.
-func (c *Client) modelSelection(model string) map[string]any {
+type turnEffortKey struct{}
+
+// WithEffort maps a request hint to a known model's supported levels.
+// Unknown models and unrecognized hints keep the configured fallback.
+func WithEffort(ctx context.Context, model, e string) context.Context {
+	e = strings.ToLower(strings.TrimSpace(e))
+	if e == "" {
+		return ctx
+	}
+	switch e {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+	default:
+		return ctx
+	}
+	switch model {
+	case "particle/particle-1":
+		switch e {
+		case "xhigh", "max":
+			e = "high"
+		case "low", "medium", "high":
+		default:
+			e = "low"
+		}
+	case "deepseek/deepseek-v4.1-flash-ads", "zai/glm-5.3-flash-ads":
+		switch e {
+		case "xhigh", "max":
+			e = "max"
+		case "medium", "high":
+			e = "high"
+		default:
+			e = "low"
+		}
+	default:
+		return ctx
+	}
+	return context.WithValue(ctx, turnEffortKey{}, e)
+}
+
+// TurnMode returns the request override or the configured default.
+func TurnMode(ctx context.Context, fallback string) string {
+	if e, ok := ctx.Value(turnEffortKey{}).(string); ok {
+		return e
+	}
+	return strings.TrimSpace(fallback)
+}
+func (c *Client) turnSelection(ctx context.Context, model string) map[string]any {
 	if model == "" {
 		return nil
 	}
 	var reasoning any
-	if mode := strings.TrimSpace(c.cfg.Upstream.ReasoningMode); mode != "" {
+	if mode := TurnMode(ctx, c.cfg.Upstream.ReasoningMode); mode != "" {
 		reasoning = mode
 	}
 	return map[string]any{
@@ -598,6 +637,12 @@ func (c *Client) modelSelection(model string) map[string]any {
 	}
 }
 
+// CreateJam opens a thread and posts its first message.
+//
+// deviceID may be empty, in which case the request omits the device binding and
+// Capy decides where to run it (cloud machine). Pass the account's own device
+// id to run on the machine the account is logged into, which is what the
+// desktop client does.
 func (c *Client) CreateJam(ctx context.Context, jwt, orgID, deviceID, text, model, title string) (*Jam, error) {
 	return c.CreateJamWithID(ctx, jwt, orgID, deviceID, text, model, title, "")
 }
@@ -617,7 +662,7 @@ type MessageFile struct {
 // scope before the create request reaches Capy. Optional files attach to the
 // jam's first message.
 func (c *Client) CreateJamWithID(ctx context.Context, jwt, orgID, deviceID, text, model, title, jamID string, files ...MessageFile) (*Jam, error) {
-	modelSel := c.modelSelection(model)
+	modelSel := c.turnSelection(ctx, model)
 	if jamID == "" {
 		jamID = NewJamID()
 	}
@@ -682,7 +727,7 @@ func (c *Client) SendMessage(ctx context.Context, jwt, orgID, jamID, text, model
 	}
 	var modelVal any // nil -> JSON null
 	if model != "" {
-		modelVal = c.modelSelection(model)
+		modelVal = c.turnSelection(ctx, model)
 	}
 	var filesVal any // nil -> JSON null
 	if len(files) > 0 {

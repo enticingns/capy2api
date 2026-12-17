@@ -31,6 +31,10 @@ func (e *apiError) Error() string { return e.Message }
 // by every protocol adapter. The status choices avoid 502/504 so reverse
 // proxies do not replace our error body.
 func (s *Server) classifyChatError(err error, requestCtx context.Context) *apiError {
+	var overflow promptOverflow
+	if errors.As(err, &overflow) {
+		return &apiError{Status: 413, Code: "prompt_too_large", Message: err.Error()}
+	}
 	if errors.Is(err, pool.ErrQueueFull) || errors.Is(err, pool.ErrQueueTimeout) {
 		code := "queue_timeout"
 		if errors.Is(err, pool.ErrQueueFull) {
@@ -62,7 +66,10 @@ func streamErrorInfo(err error) (code, msg string) {
 	if err == nil {
 		return "upstream_empty", "the model completed the turn without producing text"
 	}
+	var overflow promptOverflow
 	switch {
+	case errors.As(err, &overflow):
+		code = "prompt_too_large"
 	case errors.Is(err, pool.ErrQueueFull):
 		code = "queue_full"
 	case errors.Is(err, pool.ErrQueueTimeout):
@@ -108,6 +115,8 @@ func (s *Server) prepareChat(r *http.Request, req *chatRequest) (model, key stri
 		tr.setModel(model, req.Stream)
 		tr.setHadTools(hasTools(req.Tools))
 	}
+	req.catalog = parseToolSpecs(req.Tools)
+	req.catalogReady = true
 	toolSpecs, policy, policyErr := resolveTools(req)
 	if policyErr != nil {
 		if tr != nil {
@@ -146,6 +155,7 @@ func (s *Server) prepareChat(r *http.Request, req *chatRequest) (model, key stri
 			Message: fmt.Sprintf("model %q is not served by this gateway; it only proxies the ad-supported free models", model),
 		}
 	}
+	req.cachedDirective = s.directiveFor(req)
 	res = s.resolveSession(r, req)
 	if tr != nil {
 		tr.setSessionSource(res.Selection.Source)
@@ -167,6 +177,7 @@ func (s *Server) bindChatContext(r *http.Request, res *sessionResolution) (*http
 
 // blockingResult is the aggregated output of one non-streaming turn.
 type blockingResult struct {
+	usage             turnUsage
 	Text              string
 	Reasoning         string
 	ToolCalls         []openAIToolCall
@@ -205,7 +216,7 @@ func (s *Server) runBlocking(ctx context.Context, req *chatRequest, model, key s
 			return nil
 		},
 	})
-	out := blockingResult{Text: sb.String(), Reasoning: reasoningBuf.String(), ToolCalls: toolCalls}
+	out := blockingResult{usage: req.usage, Text: sb.String(), Reasoning: reasoningBuf.String(), ToolCalls: toolCalls}
 	if err != nil && sb.Len() == 0 && len(toolCalls) == 0 &&
 		errors.Is(err, errEmptyTurn) &&
 		s.reasoningFallbackAllowed(req) && reasoningBuf.Len() > 0 {
@@ -220,7 +231,7 @@ func (s *Server) runBlocking(ctx context.Context, req *chatRequest, model, key s
 	if err != nil {
 		log.Printf("chat: jam exchange failed (key=%q model=%q): %v", key, model, err)
 	}
-	if err != nil && sb.Len() == 0 && len(toolCalls) == 0 {
+	if err != nil {
 		aerr := s.classifyChatError(err, ctx)
 		if tr != nil {
 			tr.setError(aerr.Code)
@@ -373,7 +384,7 @@ func (s *Server) runStreamChat(w http.ResponseWriter, r *http.Request, req *chat
 	if exErr != nil {
 		log.Printf("chat stream: jam exchange failed (key=%q model=%q): %v", key, model, exErr)
 	}
-	if emitted == 0 && toolCalls == 0 {
+	if exErr != nil || (emitted == 0 && toolCalls == 0) {
 		code, msg := streamErrorInfo(exErr)
 		if tr := traceFrom(r.Context()); tr != nil {
 			tr.setError(code)
@@ -395,6 +406,7 @@ type openAIChatSink struct {
 	id      string
 	created int64
 	started bool
+	failed  bool
 }
 
 func newOpenAIChatSink(st *sseStream, req *chatRequest) *openAIChatSink {
@@ -456,12 +468,17 @@ func (o *openAIChatSink) ToolCalls(calls []openAIToolCall) error {
 }
 
 func (o *openAIChatSink) Error(code, msg string) {
+	o.failed = true
 	o.st.send("", map[string]any{
 		"error": map[string]string{"code": code, "message": msg},
 	})
 }
 
 func (o *openAIChatSink) Finish(reason string) {
+	if o.failed {
+		o.st.sendRaw("[DONE]")
+		return
+	}
 	finish := reason
 	o.chunk(map[string]any{}, &finish)
 	if o.req.StreamOptions != nil && o.req.StreamOptions.IncludeUsage {
@@ -471,11 +488,7 @@ func (o *openAIChatSink) Finish(reason string) {
 			"created": o.created,
 			"model":   o.req.Model,
 			"choices": []any{},
-			"usage": map[string]any{
-				"prompt_tokens":     0,
-				"completion_tokens": 0,
-				"total_tokens":      0,
-			},
+			"usage":   o.req.usage.chat(),
 		})
 	}
 	o.st.sendRaw("[DONE]")

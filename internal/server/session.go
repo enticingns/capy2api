@@ -68,8 +68,9 @@ type autoFingerprint struct {
 // autoIndex and are matched by lineage: the assistant message the client sends
 // back identifies which earlier jam produced it.
 type sessionStore struct {
-	ttl time.Duration
-	max int
+	slotSeq uint64
+	ttl     time.Duration
+	max     int
 
 	mu        sync.Mutex
 	m         map[string]*sessEntry
@@ -161,7 +162,8 @@ func (ss *sessionStore) get(key string) *chatSession {
 	// turns keep arriving, instead of expiring 30 minutes after creation.
 	e.expiresAt = now.Add(ss.ttl)
 	ss.hits++
-	return e.sess
+	copy := *e.sess
+	return &copy
 }
 
 func (ss *sessionStore) put(key string, s *chatSession) {
@@ -204,9 +206,9 @@ func (ss *sessionStore) resolveAuto(base string, fp autoFingerprint) string {
 	if base == "" {
 		return ""
 	}
-	now := time.Now()
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
+	now := time.Now()
 
 	slots := append([]string(nil), ss.autoIndex[base]...)
 	live := make([]string, 0, len(slots))
@@ -244,13 +246,9 @@ func (ss *sessionStore) resolveAuto(base string, fp autoFingerprint) string {
 		return bestKey
 	}
 
-	for i := 0; i < 4; i++ {
-		cand := fmt.Sprintf("%s~%x", base, now.UnixNano()+int64(i))
-		if _, exists := ss.m[cand]; !exists {
-			return cand
-		}
-	}
-	return fmt.Sprintf("%s~%x", base, now.UnixNano()+5)
+	// Concurrent requests can share the same clock tick before either is bound.
+	ss.slotSeq++
+	return fmt.Sprintf("%s~%x-%x", base, now.UnixNano(), ss.slotSeq)
 }
 
 func autoEntryMatches(e *sessEntry, fp autoFingerprint, now time.Time) bool {
@@ -323,18 +321,22 @@ func (ss *sessionStore) updateCursor(key, cursor string) {
 	ss.mu.Unlock()
 }
 
-// updateCacheUsage stores the latest observed context usage for a session.
-func (ss *sessionStore) updateCacheUsage(key string, used, budget int) {
-	if key == "" {
-		return
-	}
+// Apply delayed metrics only to the jam they describe, under one lock.
+func (ss *sessionStore) observeJam(key, jam string, used, budget int, rotate bool) bool {
 	ss.mu.Lock()
-	if e, ok := ss.m[key]; ok && e.sess != nil {
-		e.sess.contextUsed = used
-		e.sess.contextBudget = budget
-		ss.dirty = true
+	defer ss.mu.Unlock()
+	e := ss.m[key]
+	if e == nil || e.sess == nil || e.sess.jamID != jam {
+		return false
 	}
-	ss.mu.Unlock()
+	e.sess.contextUsed = used
+	e.sess.contextBudget = budget
+	if rotate {
+		e.sess.needsRotate = true
+		e.sess.rotateReason = "context_threshold"
+	}
+	ss.dirty = true
+	return true
 }
 
 // idleGap returns how long since the session's last completed turn (ms).

@@ -20,6 +20,9 @@ import (
 // back into Anthropic frames.
 
 type anthropicRequest struct {
+	OutputConfig struct {
+		Effort string `json:"effort"`
+	} `json:"output_config"`
 	Model      string             `json:"model"`
 	System     json.RawMessage    `json:"system,omitempty"`
 	Messages   []anthropicMessage `json:"messages"`
@@ -89,8 +92,9 @@ func anthropicToChat(ar *anthropicRequest) (*chatRequest, error) {
 		return nil, errors.New("empty request")
 	}
 	req := &chatRequest{
-		Model:  ar.Model,
-		Stream: ar.Stream,
+		ReasoningEffort: ar.OutputConfig.Effort,
+		Model:           ar.Model,
+		Stream:          ar.Stream,
 	}
 	if ar.Metadata != nil {
 		req.User = strings.TrimSpace(ar.Metadata.UserID)
@@ -366,7 +370,9 @@ func (s *Server) handleAnthropicMessages(w http.ResponseWriter, r *http.Request)
 	defer cancel()
 	if creq.Stream {
 		s.runStreamChat(w, r, creq, model, key, func(st *sseStream) chatStreamSink {
-			return newAnthropicSink(st, model)
+			sink := newAnthropicSink(st, model)
+			sink.req = creq
+			return sink
 		})
 		return
 	}
@@ -474,13 +480,14 @@ func anthropicMessageResponse(model string, out blockingResult) map[string]any {
 		"content":       content,
 		"stop_reason":   stopReason,
 		"stop_sequence": nil,
-		"usage":         map[string]any{"input_tokens": 0, "output_tokens": 0},
+		"usage":         out.usage.anthropic(),
 	}
 }
 
 // anthropicSink renders the shared stream as Anthropic SSE events. Blocks are
 // opened lazily and must be closed in order: thinking -> text -> tool_use.
 type anthropicSink struct {
+	req         *chatRequest
 	st          *sseStream
 	model       string
 	id          string
@@ -625,9 +632,13 @@ func (a *anthropicSink) Finish(reason string) {
 	if reason == "tool_calls" {
 		stop = "tool_use"
 	}
+	var usage turnUsage
+	if a.req != nil {
+		usage = a.req.usage
+	}
 	a.send("message_delta", map[string]any{
 		"delta": map[string]any{"stop_reason": stop, "stop_sequence": nil},
-		"usage": map[string]any{"output_tokens": 0},
+		"usage": usage.anthropic(),
 	})
 	a.send("message_stop", map[string]any{})
 }

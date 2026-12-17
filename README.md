@@ -79,6 +79,13 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 > `server.compact_rotate_tokens`、`upstream.system_change_action`（默认 `rebuild`）、
 > `pool.sticky_wait_timeout`（默认 1.5s）、`upstream.send_via`（默认 `app`）可调。
 
+### 流式请求与长会话
+
+- `upstream.prewarm_jams` 默认关闭。启用后可设置 `upstream.prewarm_model` 为单个模型 ID，留空则不限制模型。预热会额外创建上游会话；未确认初始化回合结束时走普通新建流程。
+- Responses 的 `reasoning.effort`、Chat 的 `reasoning_effort`、Messages 的 `output_config.effort` 只作用于当前请求。Particle-1 映射至 low/medium/high；DeepSeek V4.1 Flash Ads、GLM 5.3 Flash Ads 映射至 low/high/max（medium → high，xhigh → max）。none/minimal 使用最低档，不代表关闭思考。未知模型沿用 `upstream.reasoning_mode`。
+- `upstream.max_prompt_chars` 按 UTF-8 **字节**计，默认 120000，并非模型上下文窗口。优先保留指令与最新输入；无法容纳时返回 `prompt_too_large`。Responses 续聊请回传历史；仅凭 `previous_response_id` 无法恢复上下文，传入该字段会返回 400。
+- 轮询读取到的 assistant 用量会随响应返回，不额外阻塞请求查询账单。没有用量的传输路径仍可能返回零。流式输出中断会报告错误，收到部分正文不代表回合完成。
+
 ## 快速开始
 
 ### 1. 加账号

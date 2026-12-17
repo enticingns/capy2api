@@ -19,6 +19,9 @@ import (
 // This adapter converts in both directions and shares the chat pipeline.
 
 type responsesRequest struct {
+	Reasoning struct {
+		Effort string `json:"effort"`
+	} `json:"reasoning"`
 	Model             string          `json:"model"`
 	Input             json.RawMessage `json:"input"`
 	Instructions      string          `json:"instructions,omitempty"`
@@ -59,11 +62,15 @@ func responsesToChat(rr *responsesRequest) (*chatRequest, error) {
 	if rr == nil {
 		return nil, errors.New("empty request")
 	}
+	if strings.TrimSpace(rr.PreviousResponse) != "" {
+		return nil, errors.New("previous_response_id is unsupported; resend the conversation history")
+	}
 	req := &chatRequest{
-		Model:          rr.Model,
-		Stream:         rr.Stream,
-		User:           rr.User,
-		PromptCacheKey: rr.PromptCacheKey,
+		ReasoningEffort: rr.Reasoning.Effort,
+		Model:           rr.Model,
+		Stream:          rr.Stream,
+		User:            rr.User,
+		PromptCacheKey:  rr.PromptCacheKey,
 	}
 	if strings.TrimSpace(rr.Instructions) != "" {
 		req.Messages = append(req.Messages, chatMessage{Role: "system", Content: jsonString(rr.Instructions)})
@@ -338,16 +345,6 @@ func responsesToolChoice(raw json.RawMessage) (json.RawMessage, error) {
 	}
 }
 
-func responsesUsage() map[string]any {
-	return map[string]any{
-		"input_tokens":          0,
-		"output_tokens":         0,
-		"total_tokens":          0,
-		"input_tokens_details":  map[string]any{"cached_tokens": 0},
-		"output_tokens_details": map[string]any{"reasoning_tokens": 0},
-	}
-}
-
 func responsesBaseResponse(id, model string, created int64, status string) map[string]any {
 	resp := map[string]any{
 		"id":                  id,
@@ -407,7 +404,9 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if creq.Stream {
 		s.runStreamChat(w, r, creq, model, key, func(st *sseStream) chatStreamSink {
-			return newResponsesSink(st, model)
+			sink := newResponsesSink(st, model)
+			sink.req = creq
+			return sink
 		})
 		return
 	}
@@ -419,7 +418,11 @@ func (s *Server) handleResponses(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, aerr.Status, aerr.Code, aerr.Message)
 		return
 	}
-	writeJSON(w, http.StatusOK, responsesMessageResponse(model, out))
+	resp := responsesMessageResponse(model, out)
+	if rr.ParallelToolCalls != nil {
+		resp["parallel_tool_calls"] = *rr.ParallelToolCalls
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func responsesMessageResponse(model string, out blockingResult) map[string]any {
@@ -443,7 +446,7 @@ func responsesMessageResponse(model string, out blockingResult) map[string]any {
 		output = append(output, responsesFunctionCallItem(tc, true))
 	}
 	resp["output"] = output
-	resp["usage"] = responsesUsage()
+	resp["usage"] = out.usage.responses()
 	return resp
 }
 
@@ -464,6 +467,7 @@ func responsesFunctionCallItem(tc openAIToolCall, completed bool) map[string]any
 
 // responsesSink renders the shared stream as OpenAI Responses SSE events.
 type responsesSink struct {
+	req       *chatRequest
 	st        *sseStream
 	model     string
 	id        string
@@ -492,6 +496,9 @@ func (rs *responsesSink) send(event string, payload map[string]any) {
 
 func (rs *responsesSink) snapshot(status string, output []any) map[string]any {
 	resp := responsesBaseResponse(rs.id, rs.model, rs.created, status)
+	if rs.req != nil && rs.req.ParallelToolCalls != nil {
+		resp["parallel_tool_calls"] = *rs.req.ParallelToolCalls
+	}
 	if output != nil {
 		resp["output"] = output
 	}
@@ -628,14 +635,18 @@ func (rs *responsesSink) Error(code, msg string) {
 }
 
 func (rs *responsesSink) Finish(reason string) {
-	rs.finalizeText()
 	if rs.failed {
 		resp := rs.snapshot("failed", rs.output)
 		resp["error"] = map[string]any{"code": rs.failCode, "message": rs.failMsg}
 		rs.send("response.failed", map[string]any{"response": resp})
 		return
 	}
+	rs.finalizeText()
 	resp := rs.snapshot("completed", rs.output)
-	resp["usage"] = responsesUsage()
+	var usage turnUsage
+	if rs.req != nil {
+		usage = rs.req.usage
+	}
+	resp["usage"] = usage.responses()
 	rs.send("response.completed", map[string]any{"response": resp})
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 
 	"github.com/coder/websocket"
 )
@@ -121,6 +122,13 @@ func (h *Hub) Subscribe(ctx context.Context, jamID string) (*hubSub, error) {
 		return nil, err
 	}
 
+	// A freshly allocated jam may not yet exist when the first subscription arrives.
+	retry := time.AfterFunc(1300*time.Millisecond, func() {
+		if ctx.Err() == nil {
+			_ = c.write(ctx, map[string]any{"type": "subscribe", "scopes": []string{"jam:" + jamID}})
+		}
+	})
+	defer retry.Stop()
 	select {
 	case aerr := <-ack:
 		if aerr != nil {
@@ -230,6 +238,7 @@ func (h *Hub) readLoop(c *Conn) {
 				continue
 			}
 			d.JamID = msg.JamID
+			h.handleSubscribed([]string{"jam:" + msg.JamID})
 			h.dispatch(d)
 		}
 	}

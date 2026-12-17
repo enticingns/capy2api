@@ -131,7 +131,7 @@ func resolveTools(req *chatRequest) ([]toolSpec, toolPolicy, error) {
 	if err != nil {
 		return nil, p, err
 	}
-	specs := parseToolSpecs(req.Tools)
+	specs := req.allTools()
 	switch p.Mode {
 	case toolChoiceNone:
 		specs = nil

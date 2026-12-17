@@ -27,7 +27,7 @@ import (
 type FinalTextTracker struct {
 	calls     map[string]*callState
 	chosenID  string
-	proseText string
+	proseText strings.Builder
 	muText    string
 	muChosen  bool
 	emitted   string
@@ -69,8 +69,9 @@ func (t *FinalTextTracker) Apply(d Delta) string {
 		if ev.Text == "" || t.muChosen {
 			return ""
 		}
-		t.proseText += ev.Text
-		return t.advance()
+		t.proseText.WriteString(ev.Text)
+		t.emitted = t.proseText.String()
+		return ev.Text
 	case "tool-input-start":
 		if ev.Name == "message_user" {
 			t.call(ev.ID)
@@ -105,7 +106,7 @@ func (t *FinalTextTracker) Apply(d Delta) string {
 
 // advance emits the next unseen suffix of whichever channel is active.
 func (t *FinalTextTracker) advance() string {
-	candidate := t.proseText
+	candidate := t.proseText.String()
 	if t.muChosen {
 		candidate = t.muText
 	}

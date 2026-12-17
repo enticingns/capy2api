@@ -24,9 +24,11 @@ import (
 
 // chatRequest is the subset of the OpenAI chat completion request we consume.
 type chatRequest struct {
-	Model    string        `json:"model"`
-	Messages []chatMessage `json:"messages"`
-	Stream   bool          `json:"stream"`
+	usage           turnUsage
+	ReasoningEffort string        `json:"reasoning_effort"`
+	Model           string        `json:"model"`
+	Messages        []chatMessage `json:"messages"`
+	Stream          bool          `json:"stream"`
 	// Tools carries the caller's OpenAI tool definitions. The gateway bridges
 	// them at the prompt level (see toolcall.go) and returns standard
 	// tool_calls; if the array has no usable function definitions it is ignored.
@@ -37,12 +39,14 @@ type chatRequest struct {
 	// ParallelToolCalls defaults to true; false asks for at most one call.
 	ParallelToolCalls *bool `json:"parallel_tool_calls,omitempty"`
 	// StreamOptions is accepted for OpenAI streaming compatibility. When the
-	// caller asks for include_usage we emit the trailing usage chunk (with zero
-	// counts, matching the non-streaming response) before [DONE].
+	// caller asks for include_usage we emit the trailing usage chunk before [DONE].
 	StreamOptions *streamOptions `json:"stream_options,omitempty"`
 	// Resolved once in handleChat; unexported so clients cannot inject them.
-	toolSpecs  []toolSpec
-	toolPolicy toolPolicy
+	catalog         []toolSpec
+	catalogReady    bool
+	cachedDirective string
+	toolSpecs       []toolSpec
+	toolPolicy      toolPolicy
 	// User is the OpenAI end-user hint. It namespaces automatic conversations;
 	// it is not trusted as a sole conversation id because many clients send the
 	// same end-user value across unrelated chats.
@@ -162,12 +166,22 @@ const plainTextInstruction = "Answer in text only. Do not call tools, run comman
 // directiveFor returns the instruction to prepend for this request. Requests
 // carrying client tools get the tool-bridge directive instead of the plain
 // text-only one, since the bridge needs the JSON envelope contract.
+func (req *chatRequest) allTools() []toolSpec {
+	if req.catalogReady {
+		return req.catalog
+	}
+	return parseToolSpecs(req.Tools)
+}
+
 func (s *Server) directiveFor(req *chatRequest) string {
+	if req.cachedDirective != "" {
+		return req.cachedDirective
+	}
 	// The directive must stay identical for the whole conversation even when
 	// the caller flips tool_choice or parallel_tool_calls per turn. Use the
 	// full parsed tool catalog (not the policy-filtered req.toolSpecs) and a
 	// stable generation tag; per-turn policy is carried by turnConstraint.
-	specs := parseToolSpecs(req.Tools)
+	specs := req.allTools()
 	if len(specs) == 0 && len(req.toolSpecs) > 0 {
 		// Direct unit-test callers may populate toolSpecs without raw Tools.
 		specs = req.toolSpecs
@@ -181,7 +195,7 @@ func (s *Server) directiveFor(req *chatRequest) string {
 // turnConstraint returns the per-turn tool_choice/parallel constraint that is
 // appended to the latest user turn rather than the cacheable directive.
 func (s *Server) turnConstraint(req *chatRequest) string {
-	if len(parseToolSpecs(req.Tools)) == 0 && len(req.toolSpecs) == 0 {
+	if len(req.allTools()) == 0 && len(req.toolSpecs) == 0 {
 		return ""
 	}
 	policy := req.toolPolicy
@@ -300,14 +314,28 @@ func transcriptBlock(m chatMessage) (kind, text string) {
 // tail of everything, which silently discarded the agent's system prompt when a
 // large prompt exceeded the cap.
 func transcriptForLimit(msgs []chatMessage, directive string, limit int) string {
+	text, _ := checkedTranscript(msgs, directive, limit)
+	return text
+}
+
+type promptOverflow int
+
+func (p promptOverflow) Error() string {
+	return fmt.Sprintf("mandatory instructions and latest input exceed upstream.max_prompt_chars (%d bytes); shorten input or tools", int(p))
+}
+func (promptOverflow) AccountNeutral() bool { return true }
+
+// Keep pinned instructions and the latest input intact. Only complete older
+// blocks may be discarded; parallel tool results must stay together.
+func checkedTranscript(msgs []chatMessage, directive string, limit int) (string, error) {
 	if limit <= 0 {
 		limit = maxPromptChars
 	}
-	var pinned []string
-	if strings.TrimSpace(directive) != "" {
-		pinned = append(pinned, strings.TrimSpace(directive))
+	var pinned, history []string
+	if d := strings.TrimSpace(directive); d != "" {
+		pinned = append(pinned, d)
 	}
-	var history []string
+	required := 0
 	for _, m := range msgs {
 		kind, block := transcriptBlock(m)
 		if block == "" {
@@ -315,60 +343,50 @@ func transcriptForLimit(msgs []chatMessage, directive string, limit int) string 
 		}
 		if kind == "system" {
 			pinned = append(pinned, block)
-		} else {
-			history = append(history, block)
-		}
-	}
-	head := strings.Join(pinned, "\n\n")
-	body := strings.Join(history, "\n\n")
-	if len(head)+len(body)+2 <= limit {
-		if head == "" {
-			return body
-		}
-		if body == "" {
-			return head
-		}
-		return head + "\n\n" + body
-	}
-
-	const marker = "…(earlier conversation history truncated)\n\n"
-	// If the pinned instructions alone exceed the budget, preserve their tail:
-	// that is still better than dropping them entirely.
-	if len(head) >= limit {
-		return clampPromptTo(head, limit)
-	}
-	budget := limit - len(head) - 2 - len(marker)
-	if budget < 0 {
-		return head
-	}
-	// Keep as many recent history blocks as fit, newest first.
-	kept := make([]string, 0, len(history))
-	used := 0
-	for i := len(history) - 1; i >= 0; i-- {
-		b := history[i]
-		need := len(b)
-		if len(kept) > 0 {
-			need += 2
-		}
-		if used+need <= budget {
-			kept = append(kept, b)
-			used += need
 			continue
 		}
-		if len(kept) == 0 {
-			kept = append(kept, tailRunes(b, budget))
-			used = len(kept[0])
+		if m.Role == "user" || m.Role == "assistant" {
+			required = len(history)
 		}
-		break
+		history = append(history, block)
 	}
-	// kept is newest-first; restore chronological order.
-	for i, j := 0, len(kept)-1; i < j; i, j = i+1, j-1 {
-		kept[i], kept[j] = kept[j], kept[i]
+	head := strings.Join(pinned, "\n\n")
+	if len(head) > limit {
+		return "", promptOverflow(limit)
 	}
-	if len(kept) == 0 {
-		return head
+	if len(history) == 0 {
+		return head, nil
 	}
-	return head + "\n\n" + marker + strings.Join(kept, "\n\n")
+	if head != "" {
+		head += "\n\n"
+	}
+	budget := limit - len(head)
+	idx := len(history)
+	for idx > 0 {
+		n := len(history[idx-1])
+		if idx < len(history) {
+			n += 2
+		}
+		if n > budget {
+			break
+		}
+		idx--
+		budget -= n
+	}
+	if idx > required || idx == len(history) {
+		return "", promptOverflow(limit)
+	}
+	const marker = "…(earlier conversation history truncated)\n\n"
+	if idx > 0 {
+		for budget < len(marker) && idx < required {
+			budget += len(history[idx]) + 2
+			idx++
+		}
+		if budget >= len(marker) {
+			head += marker
+		}
+	}
+	return head + strings.Join(history[idx:], "\n\n"), nil
 }
 
 // tailRunes returns at most max bytes from the tail of s without splitting a
@@ -431,7 +449,8 @@ func trailingToolResults(msgs []chatMessage) string {
 // invalidated prompt-cache benefits, and let an old directive conflict with a
 // new one. A change in directive (plain-text vs tool-bridge) starts a fresh jam
 // instead of appending a second, contradictory instruction.
-func latestTurn(msgs []chatMessage) string {
+func latestTurn(msgs []chatMessage) string { return clampPrompt(latestInput(msgs)) }
+func latestInput(msgs []chatMessage) string {
 	last := strings.TrimSpace(lastUserText(msgs))
 	if toolResult := trailingToolResults(msgs); toolResult != "" {
 		last = toolResult
@@ -439,7 +458,7 @@ func latestTurn(msgs []chatMessage) string {
 	if last == "" {
 		last = imageOnlyPrompt(msgs)
 	}
-	return clampPrompt(last)
+	return last
 }
 
 // clampPrompt keeps the tail of an over-long prompt using the default budget.
@@ -867,7 +886,7 @@ func (s *Server) sendTurnMessage(ctx context.Context, acc *store.Account, jwt, o
 		mode = "app"
 	}
 	if acc != nil && acc.APIKey != "" && (mode == "public" || mode == "auto") {
-		reasoning := strings.TrimSpace(s.cfg.Upstream.ReasoningMode)
+		reasoning := upstream.TurnMode(ctx, s.cfg.Upstream.ReasoningMode)
 		req := publicapi.SendMessageRequest{
 			Text:     msg,
 			Files:    publicFiles(files),
@@ -951,6 +970,9 @@ func publicSendFallbackStatus(code int) bool {
 //   - jam status becomes idle after the agent has produced events
 //   - jam status becomes failed  -> surface the error
 func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req *chatRequest, model, overridePrompt string, emit func(text string) error, emitReasoning func(string) error) (retErr error) {
+	if req != nil {
+		ctx = upstream.WithEffort(ctx, model, req.ReasoningEffort)
+	}
 	acc := l.Acc
 	jwt, err := s.auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
 	if err != nil {
@@ -1019,6 +1041,9 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			rtCancel()
 		}
 		early.finish()
+		if retErr == nil {
+			retErr = early.Err()
+		}
 	}()
 	announceJam := func(id string) {
 		if jamCh != nil && id != "" {
@@ -1039,10 +1064,13 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	collectFresh := false
 	collectGapMs := int64(0)
 	defer func() {
-		if retErr != nil || jamID == "" || !s.cacheMetricsEnabled() {
+		if retErr != nil && jamID != "" && (errors.Is(retErr, context.Canceled) || !pool.IsClientError(retErr)) {
+			s.sess.markRotate(key, "interrupted_turn")
+		}
+		if retErr != nil || jamID == "" {
 			return
 		}
-		if retErr == nil && !sticky && s.cfg.Upstream.PrewarmJams > 0 {
+		if !sticky && s.cfg.Upstream.PrewarmJams > 0 {
 			s.ensurePrewarm(acc, jwt, org, model)
 		}
 		reqID := ""
@@ -1068,6 +1096,10 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	if sess != nil && sess.jamID != "" && sysChanged && sysAction == "rebuild" && sess.uid == acc.UID {
 		log.Printf("chat: jam rebuild reason=system_changed session=%s", key)
 	}
+	limit := s.cfg.Upstream.MaxPromptChars
+	if limit <= 0 {
+		limit = maxPromptChars
+	}
 	if canStick {
 		sticky = true
 		collectFresh = false
@@ -1077,7 +1109,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		}
 		jamID = sess.jamID
 		cursor = sess.lastEventID
-		msg := latestTurn(req.Messages)
+		msg := latestInput(req.Messages)
 		if overridePrompt != "" {
 			// A recovery attempt replaces the message so the model is told what
 			// went wrong with the previous turn rather than asked again.
@@ -1096,6 +1128,9 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				msg += "\n\n"
 			}
 			msg += turnConstraint
+		}
+		if len(msg) > limit {
+			return promptOverflow(limit)
 		}
 		// A session created before event cursors were tracked has no cursor;
 		// seed it from the thread's latest event so old transcripts are not
@@ -1128,10 +1163,6 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				log.Printf("chat: jam rebuild reason=account_changed session=%s", key)
 			}
 		}
-		limit := maxPromptChars
-		if s.cfg.Upstream.MaxPromptChars > 0 {
-			limit = s.cfg.Upstream.MaxPromptChars
-		}
 		fullDirective := directive
 		if turnConstraint != "" {
 			if fullDirective != "" {
@@ -1139,7 +1170,10 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			}
 			fullDirective += turnConstraint
 		}
-		fullPrompt := transcriptForLimit(req.Messages, fullDirective, limit)
+		fullPrompt, buildErr := checkedTranscript(req.Messages, fullDirective, limit)
+		if buildErr != nil {
+			return buildErr
+		}
 		if pre := s.takePrewarm(acc, org, model); pre != nil {
 			// A prewarmed blank jam has one automatic assistant turn already
 			// finished. Seed the cursor after it so only this turn's output is
@@ -1205,7 +1239,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	// polling every couple of seconds. Accounts without a key keep the polling
 	// path, so an un-migrated auths directory still works.
 	if acc.APIKey != "" {
-		newCursor, err := s.streamViaPublic(ctx, acc.APIKey, jamID, cursor, s.firstTokenTimeout(model), emit)
+		newCursor, err := s.streamViaPublic(ctx, acc.APIKey, jamID, cursor, s.firstTokenTimeout(model), emit, early)
 		cursor = newCursor
 		s.sess.updateCursor(key, cursor)
 		if err == nil {
@@ -1222,7 +1256,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		// A broken/failed stream is not worth retrying through the slower path
 		// unless it failed before producing anything.
 		log.Printf("chat: jam=%s public SSE failed (%v); falling back to polling", jamID, err)
-		if errors.Is(err, errNoProgress) {
+		if early.RealtimeBytes() > 0 || errors.Is(err, errNoProgress) || errors.Is(err, errPartialStream) {
 			// A stalled stream is retryable on another account; falling back to
 			// polling the same stuck jam would just spend another full timeout.
 			return err
@@ -1240,6 +1274,8 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 
 	stallTimeout := s.firstTokenTimeout(model)
 	pollCtx, guard := withStall(ctx, stallTimeout)
+	early.watch.Store(guard)
+	var seenProgress uint64
 	defer guard.Close()
 
 	seen := map[string]bool{}
@@ -1273,8 +1309,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	// went into tool calls, which this gateway does not proxy.
 	finish := func() error {
 		if emitted == 0 && len(lastAssistant) > 0 {
-			log.Printf("chat: jam=%s ended with no text; last assistant payload: %.500s",
-				jamID, lastAssistant)
+			log.Printf("chat: jam=%s no message_user text; event bytes=%d", jamID, len(lastAssistant))
 		}
 		return s.flushProse(&proseBuf, usedMessageUser, emit)
 	}
@@ -1284,9 +1319,6 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		events, err := s.client.ListEvents(pollCtx, jwt, org, jamID, 50)
 		if err != nil {
 			if e := pollStallErr(ctx, guard, stallTimeout); e != nil {
-				if emitted > 0 || sawAssistant {
-					return finish()
-				}
 				return e
 			}
 			log.Printf("chat: jam=%s poll#%d ListEvents: %v", jamID, iter, err)
@@ -1318,6 +1350,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 					continue
 				}
 				sawAssistant = true
+				req.usage.add(p.Usage)
 
 				if txt, ok := upstream.ExtractMessageUserText(ev.Payload); ok && txt != "" {
 					// Authoritative channel: drop any buffered prose copy.
@@ -1352,8 +1385,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				}
 				_ = json.Unmarshal(ev.Payload, &cp)
 				if cp.Command.Type == "stop" {
-					log.Printf("chat: jam=%s stopped by control event", jamID)
-					return finish()
+					return errors.New("capy turn stopped before completion")
 				}
 			}
 		}
@@ -1362,9 +1394,6 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		st, stErr := s.client.GetJam(pollCtx, jwt, org, jamID)
 		if stErr != nil {
 			if e := pollStallErr(ctx, guard, stallTimeout); e != nil {
-				if emitted > 0 || sawAssistant {
-					return finish()
-				}
 				return e
 			}
 			log.Printf("chat: jam=%s poll#%d GetJam: %v", jamID, iter, stErr)
@@ -1381,7 +1410,10 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			}
 		}
 
-		if newCount > 0 || status != lastStatus {
+		progress := early.progress.Load()
+		moved := progress != seenProgress
+		seenProgress = progress
+		if moved || newCount > 0 || status != lastStatus {
 			guard.Touch()
 			noProgressPolls = 0
 		}
@@ -1390,22 +1422,19 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		if st != nil {
 			switch status {
 			case upstream.JamFailed:
-				if sawAssistant {
-					return finish()
-				}
 				return fmt.Errorf("capy run failed (status=%s)", status)
 			case upstream.JamIdle:
 				// Idle before we ever saw an agent turn means the run has not
 				// started yet (the jam is created idle). Only treat idle as
 				// completion once the agent has produced something.
-				if sawAssistant {
+				if sawAssistant && st.RunStatus != "running" {
 					log.Printf("chat: jam=%s finished (idle after %d polls)", jamID, iter)
 					return finish()
 				}
 			}
 		}
 
-		if newCount == 0 {
+		if newCount == 0 && !moved {
 			noProgressPolls++
 			if limit := s.cfg.Upstream.PollStallLimit; limit > 0 && noProgressPolls >= limit && !sawAssistant {
 				if emitted > 0 {
@@ -1416,27 +1445,23 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		}
 
 		if time.Now().After(deadline) {
-			if sawAssistant {
-				return finish()
-			}
-			return errors.New("capy turn timed out with no output")
+			return errors.New("capy turn timed out before completion")
 		}
 
 		select {
 		case <-pollCtx.Done():
 			if e := pollStallErr(ctx, guard, stallTimeout); e != nil {
-				if emitted > 0 || sawAssistant {
-					return finish()
-				}
 				return e
 			}
 			return ctx.Err()
+		case <-early.finalReady:
 		case <-time.After(poll):
 		}
 	}
 }
 
 // errStopStream ends the SSE read loop early; it is not a failure.
+var errPartialStream = errors.New("incomplete upstream response")
 var errStopStream = errors.New("stop stream")
 
 // publicClient returns the cached public API client for an org API key. The
@@ -1457,7 +1482,7 @@ func (s *Server) publicClient(apiKey string) *publicapi.Client {
 // emitting text as it arrives. cursor is the last event ID already consumed
 // for this thread; only events after it are considered. It returns the latest
 // event ID seen so the session can resume without replaying old transcripts.
-func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor string, stallTimeout time.Duration, emit func(string) error) (lastID string, retErr error) {
+func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor string, stallTimeout time.Duration, emit func(string) error, live ...*earlyStream) (lastID string, retErr error) {
 	pub := s.publicClient(apiKey)
 	acc := publicapi.NewAccumulator()
 	lastID = cursor
@@ -1467,6 +1492,9 @@ func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor stri
 		turn = 10 * time.Minute
 	}
 	streamCtx, guard := withStall(ctx, stallTimeout)
+	if len(live) > 0 {
+		live[0].watch.Store(guard)
+	}
 	defer guard.Close()
 	turnCtx, cancel := context.WithTimeout(streamCtx, turn)
 	defer cancel()
@@ -1476,14 +1504,15 @@ func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor stri
 	err := pub.StreamThreadWithOptions(turnCtx, jamID, publicapi.StreamOptions{After: cursor}, func(f publicapi.Frame) error {
 		// Pure keepalive frames prove the socket is alive but not that the model
 		// is making progress; they must not defeat the stall watchdog.
-		if f.Event != "heartbeat" {
-			guard.Touch()
-		}
+
 		if f.ID != "" {
-			if cursor != "" && f.ID <= cursor {
+			if lastID != "" && f.ID <= lastID {
 				return nil // old event replayed despite the cursor
 			}
 			lastID = f.ID
+		}
+		if f.Event != "heartbeat" {
+			guard.Touch()
 		}
 		switch f.Event {
 		case "status":
@@ -1530,13 +1559,15 @@ func (s *Server) streamViaPublic(ctx context.Context, apiKey, jamID, cursor stri
 	})
 	if err != nil && !errors.Is(err, errStopStream) {
 		if emitted > 0 {
-			log.Printf("chat: jam=%s SSE ended with %v after %d chunks; keeping partial answer", jamID, err, emitted)
-			return lastID, nil
+			return lastID, fmt.Errorf("%w after %d chunks: %w", errPartialStream, emitted, err)
 		}
 		if stallTimeout > 0 && guard.Fired() && ctx.Err() == nil {
 			return lastID, fmt.Errorf("no progress for %s: %w", stallTimeout, errNoProgress)
 		}
 		return lastID, err
+	}
+	if err == nil && emitted > 0 && !acc.Done() {
+		return lastID, errPartialStream
 	}
 	if acc.Err() != nil {
 		return lastID, acc.Err()
@@ -1775,7 +1806,7 @@ func (s *Server) runWithRotation(ctx context.Context, key string, req *chatReque
 				}
 			})
 			err = s.runExchange(ctx, l, key, req, model, prompt, gate.Write, emitReasoning)
-			if err == nil && gate.Pending() {
+			if err == nil && (gate.Pending() || gate.forced()) {
 				err = gate.Finish()
 			}
 			return textChunks, toolCalls, err
@@ -1878,11 +1909,7 @@ func (s *Server) blockingChat(w http.ResponseWriter, r *http.Request, req *chatR
 				"message":       map[string]any{"role": "assistant", "content": nil, "tool_calls": res.ToolCalls},
 				"finish_reason": "tool_calls",
 			}},
-			"usage": map[string]any{
-				"prompt_tokens":     0,
-				"completion_tokens": 0,
-				"total_tokens":      0,
-			},
+			"usage": req.usage.chat(),
 		})
 		return
 	}
@@ -1896,11 +1923,7 @@ func (s *Server) blockingChat(w http.ResponseWriter, r *http.Request, req *chatR
 			"message":       map[string]any{"role": "assistant", "content": res.Text},
 			"finish_reason": "stop",
 		}},
-		"usage": map[string]any{
-			"prompt_tokens":     0,
-			"completion_tokens": 0,
-			"total_tokens":      0,
-		},
+		"usage": req.usage.chat(),
 	})
 }
 
