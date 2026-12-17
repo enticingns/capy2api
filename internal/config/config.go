@@ -26,6 +26,18 @@ type Config struct {
 
 	Server struct {
 		ReadTimeout Duration `json:"read_timeout"`
+		// MaxBodyMB caps the chat request body. Oversized bodies get an explicit
+		// 413 instead of being silently truncated into a JSON parse error.
+		MaxBodyMB int `json:"max_body_mb"`
+		// HeartbeatInterval sends an SSE comment (`: keepalive`) while a stream
+		// is waiting without output, so intermediaries and browser clients do not
+		// time out a slow first token. 0 disables the heartbeat.
+		HeartbeatInterval Duration `json:"heartbeat_interval"`
+		// ReasoningAsContent falls back to the accumulated reasoning text as the
+		// answer when a turn ends with neither content nor tool calls. It mirrors
+		// workbuddy-manager's reasoning_as_content behaviour; turns that produced
+		// any content or tool call are never modified.
+		ReasoningAsContent bool `json:"reasoning_as_content"`
 	} `json:"server"`
 
 	Clerk struct {
@@ -66,6 +78,29 @@ type Config struct {
 		MaxInFlight   int      `json:"max_in_flight"`  // per-account concurrent lease cap, 0 = unlimited
 		SessionSticky bool     `json:"session_sticky"` // bind a chat session to the jam that served it
 		StickyTTL     Duration `json:"sticky_ttl"`
+		// QueueMax bounds how many callers may wait for a slot instead of
+		// failing at once. 0 keeps the old fail-fast behaviour.
+		QueueMax int `json:"queue_max"`
+		// QueueTimeout bounds how long one caller may wait in that queue.
+		QueueTimeout Duration `json:"queue_timeout"`
+		// SessionMax bounds the sticky session table; oldest entries are evicted.
+		SessionMax int `json:"session_max"`
+		// Adaptive lets per-account concurrency and weights follow observed
+		// success and latency instead of a static cap.
+		Adaptive bool `json:"adaptive"`
+		// DefaultSession is the legacy single-thread mode. It is only honoured
+		// when ForceDefaultSession is also true: setting it alone used to fold
+		// every conversation under one API key into one Capy jam.
+		DefaultSession      string `json:"default_session"`
+		ForceDefaultSession bool   `json:"force_default_session"`
+		// StickyWait bounds how long a warm session waits for its bound account
+		// when that account is only at its concurrency cap. Exhausting the wait
+		// falls back to another account (which necessarily starts a fresh jam).
+		// 0 keeps the old immediate fallback.
+		StickyWait Duration `json:"sticky_wait_timeout"`
+		// SessionPersist writes the sticky-session table to
+		// <data_dir>/sessions.json so restarts do not discard warm jams.
+		SessionPersist bool `json:"session_persist"`
 	} `json:"pool"`
 
 	Upstream struct {
@@ -73,7 +108,16 @@ type Config struct {
 		HeaderTimeout   Duration `json:"header_timeout"`
 		DefaultModel    string   `json:"default_model"`
 		DefaultDelivery string   `json:"default_delivery"` // queue | steer | interrupt
-		MaxRotate       int      `json:"max_rotate"`
+		// ReasoningMode optionally pins Capy's per-message reasoning effort
+		// (none|instant|minimal|low|medium|high|xhigh|max|persistent). Empty
+		// leaves the model's own default in charge.
+		ReasoningMode string `json:"reasoning_mode,omitempty"`
+		// MaxPromptChars bounds what one fresh-thread transcript may send.
+		// System/developer instructions are preserved; older history is dropped
+		// first. Warm turns only send the newest input, so this rarely matters
+		// after the first turn.
+		MaxPromptChars int `json:"max_prompt_chars"`
+		MaxRotate      int `json:"max_rotate"`
 		// PollInterval is how often to re-read a jam's events while a turn runs.
 		PollInterval Duration `json:"poll_interval"`
 		// TurnTimeout bounds how long one chat completion may take end to end.
@@ -95,6 +139,37 @@ type Config struct {
 		// tool attempts and 14s without. The directive is on by default because
 		// the actions are invisible to the caller either way.
 		PlainTextDirective bool `json:"plain_text_directive"`
+		// FirstTokenTimeout cancels an attempt that has produced no event or
+		// text for this long, so a stuck turn rotates to another account in
+		// seconds instead of waiting for request_timeout.
+		FirstTokenTimeout Duration `json:"first_token_timeout"`
+		// FirstTokenByModel overrides FirstTokenTimeout per model id.
+		FirstTokenByModel map[string]Duration `json:"first_token_by_model,omitempty"`
+		// PollStallLimit ends an attempt after this many consecutive polls with
+		// no new events before any assistant message. 0 disables the check.
+		PollStallLimit int `json:"poll_stall_limit"`
+		// SendVia selects how a warm turn posts its user message:
+		// auto (default: public API when the account has an API key, with
+		// safe fallback to the app API), public, or app.
+		SendVia string `json:"send_via,omitempty"`
+		// SystemChangeAction decides what happens when the system prompt changes
+		// inside a bound session: rebuild (fresh jam, default), append (send the
+		// new system text as a delta in the same jam), or ignore (legacy).
+		SystemChangeAction string `json:"system_change_action,omitempty"`
+		// CacheMetrics enables best-effort asynchronous usage/context collection
+		// from the app API after each turn.
+		CacheMetrics *bool `json:"cache_metrics,omitempty"`
+		// CompactWarnTokens emits a warning (and metrics) once an observed
+		// context grows past this many tokens. 0 disables.
+		CompactWarnTokens int `json:"compact_warn_tokens,omitempty"`
+		// CompactRotateTokens proactively starts a fresh jam once the observed
+		// context reaches this many tokens. 0 disables (Capy auto-compacts at
+		// its own threshold).
+		CompactRotateTokens int `json:"compact_rotate_tokens,omitempty"`
+		// PrewarmJams keeps up to N blank jams per account/model ready so a
+		// fresh turn skips jam creation. 0 disables.
+		PrewarmJams  int    `json:"prewarm_jams,omitempty"`
+		PrewarmModel string `json:"prewarm_model,omitempty"`
 	} `json:"upstream"`
 
 	Models struct {
@@ -146,7 +221,44 @@ type Config struct {
 		// the machine's real one. On by default: otherwise every account shows
 		// up under the same name, which is also needlessly identifying.
 		RandomizeName bool `json:"randomize_name"`
+		// WorktreeTTL removes per-device scratch entries older than this.
+		WorktreeTTL Duration `json:"worktree_ttl"`
+		// WorktreeMaxMB caps the total bytes the file RPCs may store; writes
+		// beyond it are refused instead of filling the host disk. 0 = no cap.
+		WorktreeMaxMB int `json:"worktree_max_mb"`
 	} `json:"device_tunnel"`
+
+	// Realtime controls the early token stream. When enabled, the gateway
+	// opens Capy's realtime WebSocket in parallel with a turn and forwards the
+	// message_user final answer as it is generated; the public SSE stream still
+	// runs for authoritative completion and cursor tracking. Set enabled=false
+	// to fall back to public-SSE-only streaming.
+	Realtime struct {
+		Enabled bool   `json:"enabled"`
+		URL     string `json:"url"`
+		// Persistent reuses one WebSocket per account for all subscribed jams
+		// instead of dialing a fresh socket per request.
+		Persistent *bool `json:"persistent,omitempty"`
+	} `json:"realtime"`
+
+	// CacheGeneration is an operator-controlled tag folded into the stable tool
+	// directive. Bump it when prompt-affecting templates change outside this
+	// process so cross-jam prompt cache generations stay distinguishable.
+	CacheGeneration string `json:"cache_generation,omitempty"`
+
+	// APIKeys are named downstream keys with optional per-key limits. The
+	// legacy single api_key keeps working as the unnamed default identity.
+	APIKeys []APIKeySpec `json:"api_keys,omitempty"`
+}
+
+// APIKeySpec is one named downstream credential.
+type APIKeySpec struct {
+	Name          string   `json:"name"`
+	Key           string   `json:"key"`
+	RPM           int      `json:"rpm,omitempty"`
+	MaxConcurrent int      `json:"max_concurrent,omitempty"`
+	Models        []string `json:"models,omitempty"`
+	Disabled      bool     `json:"disabled,omitempty"`
 }
 
 // Defaults returns a config populated with values confirmed against the real
@@ -157,6 +269,9 @@ func Defaults() *Config {
 	c.AuthDir = "./auths"
 	c.DataDir = "./data"
 	c.Server.ReadTimeout = Duration(300 * time.Second)
+	c.Server.MaxBodyMB = 32
+	c.Server.HeartbeatInterval = Duration(10 * time.Second)
+	c.Server.ReasoningAsContent = true
 	c.Clerk.FrontendAPI = "https://clerk.capy.ai"
 	c.Clerk.PublishableKey = "pk_live_Y2xlcmsuY2FweS5haSQ"
 	c.Clerk.Origin = "capy://app"
@@ -171,11 +286,21 @@ func Defaults() *Config {
 	c.Pool.MaxInFlight = 2
 	c.Pool.SessionSticky = true
 	c.Pool.StickyTTL = Duration(30 * time.Minute)
+	c.Pool.QueueMax = 32
+	c.Pool.QueueTimeout = Duration(20 * time.Second)
+	c.Pool.SessionMax = 2000
+	c.Pool.Adaptive = true
+	c.Pool.DefaultSession = ""
+	c.Pool.ForceDefaultSession = false
+	c.Pool.StickyWait = Duration(1500 * time.Millisecond)
+	c.Pool.SessionPersist = true
 	// Off by default: holding a device tunnel means answering a remote agent's
 	// machine RPCs from this host, which an operator should opt into knowingly.
 	c.DeviceTunnel.Enabled = false
 	c.DeviceTunnel.AllowBash = false
 	c.DeviceTunnel.RandomizeName = true
+	c.DeviceTunnel.WorktreeTTL = Duration(24 * time.Hour)
+	c.DeviceTunnel.WorktreeMaxMB = 1024
 	// The archive is off by default: writing on the request path should be a
 	// deliberate choice. Metrics work either way.
 	c.Log.Archive = false
@@ -184,6 +309,8 @@ func Defaults() *Config {
 	c.Upstream.Timeout = Duration(300 * time.Second)
 	c.Upstream.HeaderTimeout = Duration(30 * time.Second)
 	c.Upstream.DefaultDelivery = "queue"
+	c.Upstream.ReasoningMode = ""
+	c.Upstream.MaxPromptChars = 120000
 	c.Upstream.MaxRotate = 3
 	// On by default: the gateway returns text only, so a turn spent on tool
 	// calls costs latency and yields nothing the caller can use.
@@ -193,9 +320,24 @@ func Defaults() *Config {
 	c.Upstream.RequestTimeout = Duration(180 * time.Second)
 	c.Upstream.PollInterval = Duration(1200 * time.Millisecond)
 	c.Upstream.TurnTimeout = Duration(10 * time.Minute)
+	c.Upstream.FirstTokenTimeout = Duration(45 * time.Second)
+	c.Upstream.PollStallLimit = 24
+	c.Upstream.SendVia = "app"
+	c.Upstream.SystemChangeAction = "rebuild"
+	cacheMetrics := true
+	c.Upstream.CacheMetrics = &cacheMetrics
+	c.Upstream.CompactWarnTokens = 300000
+	c.Upstream.CompactRotateTokens = 0
+	c.Upstream.PrewarmJams = 0
 	// This gateway exists to expose Capy's free tiers, so the restriction is on
 	// by default.
 	c.Models.AdsOnly = true
+	// Early token streaming through Capy's realtime gateway. On by default;
+	// failures are non-fatal and fall back to the public SSE frame.
+	c.Realtime.Enabled = true
+	c.Realtime.URL = "wss://realtime-production.cloud.capy.ai/realtime"
+	persistent := true
+	c.Realtime.Persistent = &persistent
 	return c
 }
 
@@ -281,6 +423,40 @@ func (c *Config) applyEnv() {
 	if v := os.Getenv("CAPY2API_MAX_IN_FLIGHT"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil && n >= 0 {
 			c.Pool.MaxInFlight = n
+		}
+	}
+	if v := os.Getenv("CAPY2API_REALTIME"); v == "0" || v == "false" {
+		c.Realtime.Enabled = false
+	}
+	if v := strings.TrimSpace(os.Getenv("CAPY2API_DEFAULT_SESSION")); v != "" {
+		c.Pool.DefaultSession = v
+	}
+	if v := strings.TrimSpace(os.Getenv("CAPY2API_REASONING_MODE")); v != "" {
+		c.Upstream.ReasoningMode = v
+	}
+	if v := os.Getenv("CAPY2API_MAX_PROMPT_CHARS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.Upstream.MaxPromptChars = n
+		}
+	}
+	if v := os.Getenv("CAPY2API_MAX_BODY_MB"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			c.Server.MaxBodyMB = n
+		}
+	}
+	if v := strings.TrimSpace(os.Getenv("CAPY2API_HEARTBEAT_INTERVAL")); v != "" {
+		if v == "0" || v == "off" {
+			c.Server.HeartbeatInterval = 0
+		} else if d, err := time.ParseDuration(v); err == nil && d >= 0 {
+			c.Server.HeartbeatInterval = Duration(d)
+		}
+	}
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("CAPY2API_REASONING_AS_CONTENT"))); v != "" {
+		switch v {
+		case "0", "false", "off":
+			c.Server.ReasoningAsContent = false
+		case "1", "true", "on":
+			c.Server.ReasoningAsContent = true
 		}
 	}
 }

@@ -23,12 +23,92 @@ type traceKey struct{}
 type trace struct {
 	mu sync.Mutex
 
-	model     string
-	stream    bool
-	hadTools  bool
-	account   string
-	attempts  int
-	errorCode string
+	model          string
+	stream         bool
+	hadTools       bool
+	account        string
+	attempts       int
+	errorCode      string
+	keyName        string
+	sessionSrc     string
+	jamID          string
+	sticky         bool
+	promptChars    int
+	instrChanged   bool
+	sysChanged     bool
+	firstToken     time.Time
+	firstFrame     time.Time
+	firstReasoning time.Time
+	firstContent   time.Time
+	requestID      string
+	idleGapMs      int64
+}
+
+func (t *trace) setRequestID(id string) {
+	t.mu.Lock()
+	t.requestID = id
+	t.mu.Unlock()
+}
+
+func (t *trace) getRequestID() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.requestID
+}
+
+func (t *trace) setIdleGap(ms int64) {
+	t.mu.Lock()
+	t.idleGapMs = ms
+	t.mu.Unlock()
+}
+
+func (t *trace) markFirstFrame() {
+	t.mu.Lock()
+	if t.firstFrame.IsZero() {
+		t.firstFrame = time.Now()
+	}
+	t.mu.Unlock()
+}
+
+// markFirstToken records that the model started emitting output (including a
+// buffered tool-call envelope or reasoning) without claiming that visible
+// content has reached the client yet.
+func (t *trace) markFirstToken() {
+	t.mu.Lock()
+	if t.firstToken.IsZero() {
+		t.firstToken = time.Now()
+	}
+	t.mu.Unlock()
+}
+
+func (t *trace) markFirstReasoning() {
+	now := time.Now()
+	t.mu.Lock()
+	if t.firstReasoning.IsZero() {
+		t.firstReasoning = now
+	}
+	if t.firstToken.IsZero() {
+		t.firstToken = now
+	}
+	t.mu.Unlock()
+}
+
+func (t *trace) markFirstContent() {
+	now := time.Now()
+	t.mu.Lock()
+	if t.firstContent.IsZero() {
+		t.firstContent = now
+	}
+	if t.firstToken.IsZero() {
+		t.firstToken = now
+	}
+	t.mu.Unlock()
+}
+
+func (t *trace) setKey(name string) {
+	t.mu.Lock()
+	t.keyName = name
+	t.mu.Unlock()
 }
 
 func (t *trace) setModel(model string, stream bool) {
@@ -53,6 +133,30 @@ func (t *trace) setError(code string) {
 	t.mu.Lock()
 	t.errorCode = code
 	t.mu.Unlock()
+}
+
+func (t *trace) setSessionSource(source string) {
+	t.mu.Lock()
+	t.sessionSrc = source
+	t.mu.Unlock()
+}
+
+func (t *trace) setExchange(jamID string, promptChars int, sticky, instrChanged, sysChanged bool) {
+	t.mu.Lock()
+	if t.jamID == "" {
+		t.jamID = jamID
+		t.promptChars = promptChars
+		t.sticky = sticky
+		t.instrChanged = instrChanged
+		t.sysChanged = sysChanged
+	}
+	t.mu.Unlock()
+}
+
+func (s *Server) markExchange(ctx context.Context, jamID string, promptChars int, sticky, instrChanged, sysChanged bool) {
+	if t := traceFrom(ctx); t != nil {
+		t.setExchange(jamID, promptChars, sticky, instrChanged, sysChanged)
+	}
 }
 
 // withTrace attaches a trace to ctx.
@@ -124,6 +228,8 @@ func (s *Server) recordChatRequest(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
 		ctx, t := withTrace(r.Context())
+		reqID := reqlog.NewRequestID()
+		t.setRequestID(reqID)
 		r = r.WithContext(ctx)
 
 		sw := &statusWriter{ResponseWriter: w}
@@ -132,26 +238,52 @@ func (s *Server) recordChatRequest(next http.HandlerFunc) http.HandlerFunc {
 			dur := time.Since(start)
 			t.mu.Lock()
 			ev := reqlog.Event{
-				Time:       start,
-				RequestID:  reqlog.NewRequestID(),
-				Path:       r.URL.Path,
-				Account:    reqlog.MaskAccount(t.account),
-				Model:      t.model,
-				Stream:     t.stream,
-				HadTools:   t.hadTools,
-				Status:     sw.status,
-				Outcome:    outcomeFor(sw.status, t.errorCode),
-				DurationMs: dur.Milliseconds(),
-				BytesOut:   sw.bytes,
-				Attempts:   t.attempts,
-				ErrorCode:  t.errorCode,
-				ClientIP:   clientIP(r),
-				UserAgent:  truncateUA(r.UserAgent()),
+				Time:               start,
+				RequestID:          reqID,
+				Path:               r.URL.Path,
+				Account:            reqlog.MaskAccount(t.account),
+				Model:              t.model,
+				Stream:             t.stream,
+				HadTools:           t.hadTools,
+				Status:             sw.status,
+				Outcome:            outcomeFor(sw.status, t.errorCode),
+				DurationMs:         dur.Milliseconds(),
+				BytesOut:           sw.bytes,
+				Attempts:           t.attempts,
+				ErrorCode:          t.errorCode,
+				ClientIP:           clientIP(r),
+				UserAgent:          truncateUA(r.UserAgent()),
+				KeyName:            t.keyName,
+				SessionSource:      t.sessionSrc,
+				JamID:              t.jamID,
+				Sticky:             t.sticky,
+				PromptChars:        t.promptChars,
+				InstructionChanged: t.instrChanged,
+				SystemChanged:      t.sysChanged,
+				IdleGapMs:          t.idleGapMs,
 			}
 			t.mu.Unlock()
 
 			if !sw.firstByte.IsZero() {
 				ev.TTFBMs = sw.firstByte.Sub(start).Milliseconds()
+			}
+			t.mu.Lock()
+			firstToken := t.firstToken
+			firstFrame := t.firstFrame
+			firstReasoning := t.firstReasoning
+			firstContent := t.firstContent
+			t.mu.Unlock()
+			if !firstToken.IsZero() {
+				ev.TTFTMs = firstToken.Sub(start).Milliseconds()
+			}
+			if !firstFrame.IsZero() {
+				ev.FirstFrameMs = firstFrame.Sub(start).Milliseconds()
+			}
+			if !firstReasoning.IsZero() {
+				ev.FirstReasoningMs = firstReasoning.Sub(start).Milliseconds()
+			}
+			if !firstContent.IsZero() {
+				ev.FirstContentMs = firstContent.Sub(start).Milliseconds()
 			}
 			ev.OK = ev.Outcome == reqlog.OutcomeSuccess
 			s.reqLog.Record(ev)

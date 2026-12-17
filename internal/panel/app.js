@@ -72,14 +72,57 @@ function shortId(id) {
   return id.length <= 18 ? id : id.slice(0, 10) + '…' + id.slice(-6);
 }
 
+function mb(v) {
+  if (v === null || v === undefined) return '—';
+  return (Number(v) / 1048576).toFixed(1) + ' MB';
+}
+
 function renderSummary(o) {
   const el = $('summary');
   el.replaceChildren();
+  const sv = o.server || {};
+  const q = (o.pool && o.pool.queue) || (sv.pool && sv.pool.queue) || {};
+  const st = sv.sticky || {};
+  const ms = sv.models || {};
+  const wt = o.worktrees || {};
+  const tn = sv.tunnel || {};
+  let modelVal = '尚未刷新';
+  if (ms.free_at) {
+    modelVal = hhmmss(ms.free_at) + ' 刷新 · ' + (ms.free_count || 0) + ' 个'
+      + (ms.free_stale ? '（已过期）' : '');
+  }
+  if (ms.free_error) modelVal += ' · 错误: ' + ms.free_error;
+  const cs = sv.cache || {};
+  const hubs = sv.realtime_hubs || {};
+  const hubRows = Object.values(hubs);
+  const hubOnline = hubRows.filter((h) => h.connected).length;
   const rows = [
     ['账号', String(o.accounts.length) + ' 个（池内 ' + o.pool.loaded + '）'],
     ['轮转策略', o.pool.strategy],
     ['模型策略', o.models.ads_only ? '仅免费模型' : '全部模型'],
     ['免费模型', String((o.models.free || []).length) + ' 个'],
+    ['模型缓存', modelVal],
+    ['排队', (q.queue_depth || 0) + '/' + (q.queue_max || 0) + ' 等待 · 入队 ' + (q.queue_enqueued || 0)
+      + ' · 超时 ' + (q.queue_timeouts || 0) + ' · 满 ' + (q.queue_full || 0)
+      + ' · 平均等待 ' + (q.queue_wait_avg_ms ? Math.round(q.queue_wait_avg_ms) + 'ms' : '—')],
+    ['粘性会话', (st.entries || 0) + '/' + (st.max || 0) + ' · 命中率 ' + pct(st.hit_rate || 0)
+      + ' · 锁 ' + (st.active_locks || 0)
+      + (st.persisted ? ' · 已落盘' : '')],
+    ['粘性等待', (q.sticky_wait_count || 0) + ' 次 · 超时 ' + (q.sticky_wait_timeouts || 0)
+      + ' · 回退 ' + (q.sticky_wait_fallbacks || 0)
+      + ' · 平均 ' + (q.sticky_wait_avg_ms ? Math.round(q.sticky_wait_avg_ms) + 'ms' : '—')],
+    ['上下文缓存', (cs.turns || 0) + ' 轮 · 命中率 ' + pct(cs.cache_hit_rate || 0)
+      + ' · 读 ' + (cs.cache_read_tokens || 0) + ' / 入 ' + (cs.input_tokens || 0)
+      + ' · 新对话首轮命中 ' + pct(cs.fresh_cache_hit_rate || 0) + '（' + (cs.fresh_turns || 0) + ' 轮）'],
+    ['上下文窗口', cs.context_used_tokens
+      ? ((cs.context_used_tokens || 0) + ' / ' + (cs.context_budget_tokens || 0)
+        + ' · 预警 ' + (cs.context_warnings || 0) + ' · 轮换 ' + (cs.context_rotations || 0))
+      : '尚无数据'],
+    ['实时常驻', hubOnline + '/' + hubRows.length + ' 连接在线 · 预热 jam 就绪 ' + (sv.prewarm_jams_ready || 0)
+      + ' · 代际 ' + (sv.cache_generation || '—')],
+    ['隧道', sv.tunnel ? ((tn.enabled ? '启用' : '禁用') + ' · 在线 ' + (tn.online || 0)
+      + '/' + (tn.active || 0) + ' · 重连 ' + (tn.reconnects || 0)) : '—'],
+    ['Worktree', wt.max_bytes ? (mb(wt.bytes) + ' / ' + mb(wt.max_bytes) + ' · ' + (wt.entries || 0) + ' 个目录') : '—'],
     ['auths 目录', o.auth_dir],
   ];
   for (const [k, v] of rows) {
@@ -141,6 +184,17 @@ function renderAccounts(list) {
     }
     if (a.in_flight) st.append(document.createTextNode(' '), text(a.in_flight + ' 进行中', 'muted'));
     if (a.fails) st.append(document.createTextNode(' '), text('失败 ' + a.fails, 'muted'));
+    if (a.auth_invalid) st.append(document.createTextNode(' '), pill('凭据失效', 'bad'));
+    if (a.effective_limit) st.append(document.createTextNode(' '), text('并发 ' + a.in_flight + '/' + a.effective_limit, 'muted'));
+    if (a.samples) {
+      const d = document.createElement('div');
+      d.className = 'muted';
+      d.style.fontSize = '12px';
+      d.textContent = 'p50 ' + ms(Math.round(a.p50_ms || 0)) + ' · p95 ' + ms(Math.round(a.p95_ms || 0))
+        + ' · 成功率 ' + pct(a.success_rate || 0) + ' · 样本 ' + a.samples
+        + (a.ttft_samples ? ' · 首字 p50 ' + ms(Math.round(a.ttft_p50_ms || 0)) + ' · p95 ' + ms(Math.round(a.ttft_p95_ms || 0)) : '');
+      st.append(d);
+    }
     if (a.warnings && a.warnings.length) {
       const ul = document.createElement('ul');
       ul.className = 'warnlist';
@@ -325,6 +379,8 @@ function renderMetrics(s) {
     ['成功率', pct(s.success_rate)],
     ['HTTP 成功率', pct(s.http_success_rate)],
     ['平均耗时', ms(Math.round(s.avg_duration_ms || 0))],
+    ['首帧 P50 / P95', s.first_frame_samples ? ms(Math.round(s.first_frame_p50_ms || 0)) + ' / ' + ms(Math.round(s.first_frame_p95_ms || 0)) + ' · ' + s.first_frame_samples + ' 次' : '—'],
+    ['正文首字 P50 / P95', s.first_content_samples ? ms(Math.round(s.first_content_p50_ms || 0)) + ' / ' + ms(Math.round(s.first_content_p95_ms || 0)) + ' · ' + s.first_content_samples + ' 次' : '—'],
     ['启动时间', hhmmss(s.started_at)],
     ['归档', a.enabled
       ? (a.files + ' 个文件，' + (a.bytes / 1024).toFixed(0) + ' KB' +
@@ -345,7 +401,7 @@ function renderRecent(events) {
   if (!events.length) {
     const tr = document.createElement('tr');
     const td = document.createElement('td');
-    td.colSpan = 8;
+    td.colSpan = 10;
     td.append(text('暂无请求', 'muted'));
     tr.append(td);
     body.append(tr);
@@ -356,15 +412,56 @@ function renderRecent(events) {
     const tr = document.createElement('tr');
     cell(tr, text(hhmmss(e.time), 'muted'));
     cell(tr, pill(e.ok ? '成功' : (e.outcome || '失败'), e.ok ? 'ok' : 'bad'));
+    if (e.session_source) {
+      const sess = document.createElement('span');
+      sess.append(pill(e.sticky ? '复用' : '新对话', e.sticky ? 'ok' : 'warn'));
+      if (e.jam_id) sess.title = 'jam ' + e.jam_id + ' · ' + e.session_source + (e.prompt_chars ? ' · ' + e.prompt_chars + ' 字符' : '');
+      cell(tr, sess);
+    } else {
+      cell(tr, text('—', 'muted'));
+    }
     const modelCell = document.createElement('span');
     modelCell.append(mono(e.model || '—'));
-    // A request that carried tools cannot be served as tool calls by this
-    // gateway; flagging it explains slow turns and empty answers.
+    // A request that carried tools is bridged through a JSON envelope and
+    // validated before returning OpenAI tool_calls; flag it for visibility.
     if (e.had_tools) modelCell.append(document.createTextNode(' '), pill('tools', 'warn'));
     cell(tr, modelCell);
     cell(tr, mono(e.account || '—'));
     cell(tr, text(ms(e.duration_ms), 'num'));
-    cell(tr, text(e.ttfb_ms ? ms(e.ttfb_ms) : '—', 'num'));
+    const ttft = e.ttft_ms || e.ttfb_ms;
+    const firstCell = document.createElement('td');
+    firstCell.className = 'num';
+    firstCell.append(text(ttft ? ms(ttft) : '—'));
+    if (e.first_content_ms && e.first_content_ms !== ttft) {
+      const sub = document.createElement('div');
+      sub.className = 'muted';
+      sub.style.fontSize = '11px';
+      sub.textContent = '正文 ' + ms(e.first_content_ms);
+      firstCell.append(sub);
+    }
+    const timing = [];
+    if (e.first_frame_ms) timing.push('首帧 ' + ms(e.first_frame_ms));
+    if (e.first_reasoning_ms) timing.push('思考首字 ' + ms(e.first_reasoning_ms));
+    if (e.first_content_ms) timing.push('正文首字 ' + ms(e.first_content_ms));
+    if (timing.length) firstCell.title = timing.join(' · ');
+    tr.append(firstCell);
+    const cacheCell = document.createElement('td');
+    cacheCell.className = 'num';
+    if (e.cache_input_tokens) {
+      cacheCell.append(text(pct(e.cache_hit_rate || 0)));
+      const sub = document.createElement('div');
+      sub.className = 'muted';
+      sub.style.fontSize = '11px';
+      sub.textContent = '读 ' + (e.cache_read_tokens || 0) + ' · 入 ' + e.cache_input_tokens
+        + (e.context_used_tokens ? ' · 上下文 ' + e.context_used_tokens : '')
+        + (e.idle_gap_ms ? ' · 间隔 ' + Math.round(e.idle_gap_ms / 1000) + 's' : '');
+      cacheCell.append(sub);
+      cacheCell.title = 'cache write ' + (e.cache_write_tokens || 0)
+        + ' · reasoning ' + (e.cache_reasoning_tokens || 0);
+    } else {
+      cacheCell.append(text('—', 'muted'));
+    }
+    cell(tr, cacheCell);
     cell(tr, text(e.bytes_out ? e.bytes_out + 'B' : '—', 'num'));
     const src = document.createElement('span');
     src.className = 'mono';
@@ -470,6 +567,9 @@ async function load() {
   renderAccounts(o.accounts);
   renderModels(o.models.free);
   await loadConfig();
+  await loadKeys(o.server).catch((e) => {
+    $('keysMasked').textContent = '密钥接口不可用：' + e.message;
+  });
   // Metrics and logs are cheap in-memory reads, so they ride along with a
   // refresh instead of needing their own click. Failure here must not blank the
   // rest of the panel: an old server without these endpoints should still show
@@ -487,6 +587,53 @@ async function loadConfig() {
   $('hiddenList').value = (c.models.hidden || []).join('\n');
   $('saveCfg').disabled = !c.writable;
   if (!c.writable) $('saveCfg').title = '启动时未指定 -config，配置不可写';
+}
+
+async function loadKeys(serverStatus) {
+  const r = await api('/panel/api/keys');
+  const keys = r.keys || [];
+  const info = {};
+  for (const k of (serverStatus && serverStatus.keys) || []) info[k.name] = k;
+  $('keysMasked').textContent = keys.length
+    ? keys.map((k) => {
+      const s = info[k.name] || {};
+      let stat = '';
+      if (s.accepted !== undefined) stat = ' 请求 ' + (s.accepted || 0) + ' 拒 ' + (s.rejected || 0);
+      if (s.completed) stat += ' 完成 ' + s.completed + ' 成功率 ' + pct(s.success_rate || 0) + ' 平均 ' + ms(Math.round(s.avg_duration_ms || 0));
+      return k.name + '=' + k.key_masked + (k.disabled ? '(禁用)' : '') + stat;
+    }).join(' ｜ ')
+    : '未配置命名 Key（仅使用 legacy api_key）';
+  const lines = keys.map((k) => [
+    k.name,
+    '',
+    k.rpm || 0,
+    k.max_concurrent || 0,
+    (k.models || []).join(','),
+    k.disabled ? 'true' : 'false',
+  ].join(' | '));
+  $('keysList').value = lines.join('\n');
+  $('saveKeysBtn').disabled = !r.writable;
+}
+
+async function saveKeys() {
+  const keys = [];
+  const lines = $('keysList').value.split('\n').map((x) => x.trim()).filter(Boolean);
+  for (const line of lines) {
+    const parts = line.split('|').map((x) => x.trim());
+    const [name, keyVal, rpm, maxc, models, disabled] = parts;
+    if (!name) throw new Error('每行必须有名称：' + line);
+    keys.push({
+      name,
+      key: keyVal || '',
+      rpm: parseInt(rpm || '0', 10) || 0,
+      max_concurrent: parseInt(maxc || '0', 10) || 0,
+      models: (models || '').split(',').map((x) => x.trim()).filter(Boolean),
+      disabled: (disabled || '').toLowerCase() === 'true',
+    });
+  }
+  await api('/panel/api/keys', { method: 'POST', body: { keys } });
+  toast('API Keys 已保存', 'ok');
+  await load();
 }
 
 async function runTest(uid) {
@@ -704,6 +851,10 @@ $('importBtn').onclick = async () => {
 };
 $('saveCfg').onclick = async () => {
   try { await saveConfig(); } catch (e) { toast(e.message, 'err'); }
+};
+$('saveKeysBtn').onclick = async () => {
+  $('saveKeysBtn').disabled = true;
+  try { await saveKeys(); } catch (e) { toast(e.message, 'err'); } finally { $('saveKeysBtn').disabled = false; }
 };
 $('pwdLoginBtn').onclick = async () => {
   $('pwdLoginBtn').disabled = true;

@@ -18,6 +18,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -75,19 +76,56 @@ type Event struct {
 	Account   string    `json:"account,omitempty"`
 	Model     string    `json:"model,omitempty"`
 	Stream    bool      `json:"stream,omitempty"`
-	// HadTools records that the caller asked for tool calling, which this
-	// gateway cannot proxy. It explains slow turns and empty answers without
-	// needing the request body, which is never stored.
+	// HadTools records that the caller sent OpenAI tool definitions, whether
+	// they were usable for the prompt-level tool bridge or not.
 	HadTools bool `json:"had_tools,omitempty"`
+	// SessionSource says how the Capy thread was chosen: header:..., body:...,
+	// default (forced single-thread mode), or auto (conversation lineage).
+	SessionSource string `json:"session_source,omitempty"`
+	// JamID is the Capy thread used for this request. It is an opaque id, not
+	// prompt content, and lets an operator confirm that a new chat produced a
+	// new thread instead of joining an existing one.
+	JamID string `json:"jam_id,omitempty"`
+	// Sticky is true when an existing warm jam was reused; false with JamID set
+	// means the request created a new thread.
+	Sticky bool `json:"sticky,omitempty"`
+	// PromptChars and SystemChanged expose context growth without logging any
+	// prompt text. InstructionChanged means a changed tool/plain mode forced a
+	// fresh thread.
+	PromptChars        int  `json:"prompt_chars,omitempty"`
+	InstructionChanged bool `json:"instruction_changed,omitempty"`
+	SystemChanged      bool `json:"system_changed,omitempty"`
+
+	// Cache/context accounting filled asynchronously from Capy's app API after
+	// the turn (never on the response path). CacheHitRate is cacheRead/input.
+	CacheInputTokens     int            `json:"cache_input_tokens,omitempty"`
+	CacheOutputTokens    int            `json:"cache_output_tokens,omitempty"`
+	CacheReadTokens      int            `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens     int            `json:"cache_write_tokens,omitempty"`
+	CacheReasoningTokens int            `json:"cache_reasoning_tokens,omitempty"`
+	CacheHitRate         float64        `json:"cache_hit_rate,omitempty"`
+	ContextUsedTokens    int            `json:"context_used_tokens,omitempty"`
+	ContextBudgetTokens  int            `json:"context_budget_tokens,omitempty"`
+	ContextSegments      map[string]int `json:"context_segments,omitempty"`
+	IdleGapMs            int64          `json:"idle_gap_ms,omitempty"`
 
 	Status     int    `json:"status"`
 	OK         bool   `json:"ok"`
 	Outcome    string `json:"outcome"`
 	DurationMs int64  `json:"duration_ms"`
-	// TTFBMs is time to first byte of the answer. For this gateway it is the
-	// only latency figure that distinguishes "slow to start" from "slow to
-	// finish", since the free models emit a single frame at the end.
+	// TTFBMs is time to first HTTP body byte. Streaming responses flush an SSE
+	// header/role frame immediately, so this is not the model's first token.
 	TTFBMs int64 `json:"ttfb_ms,omitempty"`
+	// TTFTMs is time to first model output token (reasoning_content or
+	// content/tool_calls) measured from request start.
+	TTFTMs int64 `json:"ttft_ms,omitempty"`
+	// FirstFrameMs is the first upstream data frame/event (or realtime delta),
+	// separating upstream startup from model thinking time.
+	FirstFrameMs int64 `json:"first_frame_ms,omitempty"`
+	// FirstReasoningMs is the first reasoning_content delta.
+	FirstReasoningMs int64 `json:"first_reasoning_ms,omitempty"`
+	// FirstContentMs is the first visible content or tool_call delta.
+	FirstContentMs int64 `json:"first_content_ms,omitempty"`
 	// Attempts counts how many accounts were tried before this one answered.
 	Attempts int `json:"attempts,omitempty"`
 
@@ -99,6 +137,9 @@ type Event struct {
 
 	ClientIP  string `json:"client_ip,omitempty"`
 	UserAgent string `json:"user_agent,omitempty"`
+	// KeyName is the named API key that authenticated the request ("default"
+	// for the legacy api_key).
+	KeyName string `json:"key_name,omitempty"`
 }
 
 // Filter selects recent records from the archive.
@@ -126,31 +167,68 @@ type ArchiveStats struct {
 	LastError     string `json:"last_error,omitempty"`
 }
 
+// KeyStats aggregates completed requests for one API key name.
+type KeyStats struct {
+	Requests      int64   `json:"requests"`
+	Succeeded     int64   `json:"succeeded"`
+	Failed        int64   `json:"failed"`
+	SuccessRate   float64 `json:"success_rate"`
+	AvgDurationMs float64 `json:"avg_duration_ms"`
+}
+
+type keyAccum struct {
+	requests int64
+	ok       int64
+	durSum   int64
+}
+
 // Snapshot is everything the panel reads in one call.
 type Snapshot struct {
-	StartedAt       time.Time    `json:"started_at"`
-	Completed       int64        `json:"completed"`
-	InFlight        int64        `json:"in_flight"`
-	Succeeded       int64        `json:"succeeded"`
-	Failed          int64        `json:"failed"`
-	SuccessRate     float64      `json:"success_rate"`
-	HTTPSuccessRate float64      `json:"http_success_rate"`
-	AvgDurationMs   float64      `json:"avg_duration_ms"`
-	Recent          []Event      `json:"recent"`
-	Archive         ArchiveStats `json:"archive"`
+	StartedAt           time.Time           `json:"started_at"`
+	Completed           int64               `json:"completed"`
+	InFlight            int64               `json:"in_flight"`
+	Succeeded           int64               `json:"succeeded"`
+	Failed              int64               `json:"failed"`
+	SuccessRate         float64             `json:"success_rate"`
+	HTTPSuccessRate     float64             `json:"http_success_rate"`
+	AvgDurationMs       float64             `json:"avg_duration_ms"`
+	DurationP50Ms       float64             `json:"duration_p50_ms"`
+	DurationP95Ms       float64             `json:"duration_p95_ms"`
+	TTFP50Ms            float64             `json:"ttfb_p50_ms"`
+	TTFP95Ms            float64             `json:"ttfb_p95_ms"`
+	TTFBCount           int                 `json:"ttfb_samples"`
+	TTFTP50Ms           float64             `json:"ttft_p50_ms"`
+	TTFTP95Ms           float64             `json:"ttft_p95_ms"`
+	TTFTSamples         int                 `json:"ttft_samples"`
+	FirstFrameP50Ms     float64             `json:"first_frame_p50_ms"`
+	FirstFrameP95Ms     float64             `json:"first_frame_p95_ms"`
+	FirstFrameCount     int                 `json:"first_frame_samples"`
+	FirstContentP50     float64             `json:"first_content_p50_ms"`
+	FirstContentP95     float64             `json:"first_content_p95_ms"`
+	FirstContentSamples int                 `json:"first_content_samples"`
+	CacheSamples        int                 `json:"cache_samples"`
+	CacheInputTokens    int64               `json:"cache_input_tokens"`
+	CacheReadTokens     int64               `json:"cache_read_tokens"`
+	CacheHitRate        float64             `json:"cache_hit_rate"`
+	ContextUsedAvg      float64             `json:"context_used_avg,omitempty"`
+	ByKey               map[string]KeyStats `json:"by_key,omitempty"`
+	Recent              []Event             `json:"recent"`
+	Archive             ArchiveStats        `json:"archive"`
 }
 
 // Recorder is the concurrency-safe entry point.
 type Recorder struct {
 	started time.Time
 
-	mu          sync.Mutex
-	recent      []Event
-	completed   int64
-	succeeded   int64
-	failed      int64
-	httpOK      int64
-	durationSum int64
+	mu           sync.Mutex
+	recent       []Event
+	pendingCache map[string]CacheUpdate
+	completed    int64
+	succeeded    int64
+	failed       int64
+	httpOK       int64
+	durationSum  int64
+	byKey        map[string]*keyAccum
 
 	inFlight int64
 
@@ -160,7 +238,7 @@ type Recorder struct {
 // New builds a Recorder. A nil or disabled config still gives working
 // in-memory metrics.
 func New(cfg Config) *Recorder {
-	r := &Recorder{started: time.Now()}
+	r := &Recorder{started: time.Now(), byKey: map[string]*keyAccum{}, pendingCache: map[string]CacheUpdate{}}
 	if cfg.Enabled && cfg.Dir != "" {
 		r.archive = newArchiveWriter(cfg)
 	}
@@ -175,6 +253,10 @@ func (r *Recorder) Record(e Event) {
 	atomic.AddInt64(&r.inFlight, -1)
 
 	r.mu.Lock()
+	if u, ok := r.pendingCache[e.RequestID]; ok {
+		applyCacheUpdate(&e, u)
+		delete(r.pendingCache, e.RequestID)
+	}
 	r.recent = append(r.recent, e)
 	if overflow := len(r.recent) - recentLimit; overflow > 0 {
 		r.recent = r.recent[overflow:]
@@ -189,10 +271,80 @@ func (r *Recorder) Record(e Event) {
 		r.httpOK++
 	}
 	r.durationSum += e.DurationMs
+	if name := e.KeyName; name != "" {
+		acc := r.byKey[name]
+		if acc == nil {
+			acc = &keyAccum{}
+			r.byKey[name] = acc
+		}
+		acc.requests++
+		if e.OK {
+			acc.ok++
+		}
+		acc.durSum += e.DurationMs
+	}
 	r.mu.Unlock()
 
 	if r.archive != nil {
 		r.archive.enqueue(e)
+	}
+}
+
+// CacheUpdate carries asynchronous token/context accounting for an already
+// recorded request.
+type CacheUpdate struct {
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
+	ReasoningTokens  int
+	ContextUsed      int
+	ContextBudget    int
+	ContextSegments  map[string]int
+}
+
+// UpdateCache attaches cache/context accounting to the most recent matching
+// request. It is best-effort: if the request already rolled out of the ring the
+// update is dropped. Archive files are append-only and keep the request-time
+// snapshot; the in-memory ring and snapshot carry the updated values.
+func (r *Recorder) UpdateCache(requestID string, u CacheUpdate) {
+	if requestID == "" {
+		return
+	}
+	r.mu.Lock()
+	updated := false
+	for i := len(r.recent) - 1; i >= 0; i-- {
+		if r.recent[i].RequestID != requestID {
+			continue
+		}
+		applyCacheUpdate(&r.recent[i], u)
+		updated = true
+		break
+	}
+	if !updated {
+		// The handler may not have called Record yet; keep the update briefly
+		// so Record can apply it to the right event.
+		if len(r.pendingCache) > 256 {
+			r.pendingCache = map[string]CacheUpdate{}
+		}
+		r.pendingCache[requestID] = u
+	}
+	r.mu.Unlock()
+}
+
+func applyCacheUpdate(e *Event, u CacheUpdate) {
+	e.CacheInputTokens = u.InputTokens
+	e.CacheOutputTokens = u.OutputTokens
+	e.CacheReadTokens = u.CacheReadTokens
+	e.CacheWriteTokens = u.CacheWriteTokens
+	e.CacheReasoningTokens = u.ReasoningTokens
+	if u.InputTokens > 0 {
+		e.CacheHitRate = float64(u.CacheReadTokens) / float64(u.InputTokens)
+	}
+	e.ContextUsedTokens = u.ContextUsed
+	e.ContextBudgetTokens = u.ContextBudget
+	if len(u.ContextSegments) > 0 {
+		e.ContextSegments = u.ContextSegments
 	}
 }
 
@@ -214,12 +366,94 @@ func (r *Recorder) Snapshot() Snapshot {
 		out.HTTPSuccessRate = float64(r.httpOK) / float64(r.completed)
 		out.AvgDurationMs = float64(r.durationSum) / float64(r.completed)
 	}
+	if len(r.byKey) > 0 {
+		out.ByKey = make(map[string]KeyStats, len(r.byKey))
+		for name, acc := range r.byKey {
+			ks := KeyStats{Requests: acc.requests, Succeeded: acc.ok, Failed: acc.requests - acc.ok}
+			if acc.requests > 0 {
+				ks.SuccessRate = float64(acc.ok) / float64(acc.requests)
+				ks.AvgDurationMs = float64(acc.durSum) / float64(acc.requests)
+			}
+			out.ByKey[name] = ks
+		}
+	}
 	r.mu.Unlock()
 
 	if r.archive != nil {
 		out.Archive = r.archive.stats()
 	}
+	durations := make([]float64, 0, len(out.Recent))
+	ttfbs := make([]float64, 0, len(out.Recent))
+	ttfts := make([]float64, 0, len(out.Recent))
+	firstFrames := make([]float64, 0, len(out.Recent))
+	firstContents := make([]float64, 0, len(out.Recent))
+	var cacheIn, cacheRead int64
+	var cacheSamples int
+	var ctxUsedSum int64
+	for _, e := range out.Recent {
+		if e.CacheInputTokens > 0 {
+			cacheSamples++
+			cacheIn += int64(e.CacheInputTokens)
+			cacheRead += int64(e.CacheReadTokens)
+		}
+		if e.ContextUsedTokens > 0 {
+			ctxUsedSum += int64(e.ContextUsedTokens)
+		}
+		durations = append(durations, float64(e.DurationMs))
+		if e.TTFBMs > 0 {
+			ttfbs = append(ttfbs, float64(e.TTFBMs))
+		}
+		if e.TTFTMs > 0 {
+			ttfts = append(ttfts, float64(e.TTFTMs))
+		}
+		if e.FirstFrameMs > 0 {
+			firstFrames = append(firstFrames, float64(e.FirstFrameMs))
+		}
+		if e.FirstContentMs > 0 {
+			firstContents = append(firstContents, float64(e.FirstContentMs))
+		}
+	}
+	out.DurationP50Ms = percentileSorted(durations, 0.50)
+	out.DurationP95Ms = percentileSorted(durations, 0.95)
+	out.TTFBCount = len(ttfbs)
+	out.TTFP50Ms = percentileSorted(ttfbs, 0.50)
+	out.TTFP95Ms = percentileSorted(ttfbs, 0.95)
+	out.TTFTSamples = len(ttfts)
+	out.TTFTP50Ms = percentileSorted(ttfts, 0.50)
+	out.TTFTP95Ms = percentileSorted(ttfts, 0.95)
+	out.FirstFrameCount = len(firstFrames)
+	out.FirstFrameP50Ms = percentileSorted(firstFrames, 0.50)
+	out.FirstFrameP95Ms = percentileSorted(firstFrames, 0.95)
+	out.FirstContentSamples = len(firstContents)
+	out.FirstContentP50 = percentileSorted(firstContents, 0.50)
+	out.FirstContentP95 = percentileSorted(firstContents, 0.95)
+	out.CacheSamples = cacheSamples
+	out.CacheInputTokens = cacheIn
+	out.CacheReadTokens = cacheRead
+	if cacheIn > 0 {
+		out.CacheHitRate = float64(cacheRead) / float64(cacheIn)
+	}
+	if cacheSamples > 0 {
+		out.ContextUsedAvg = float64(ctxUsedSum) / float64(cacheSamples)
+	}
 	return out
+}
+
+// percentileSorted sorts values in place and returns the nearest-rank
+// percentile (0 for an empty slice).
+func percentileSorted(vals []float64, q float64) float64 {
+	if len(vals) == 0 {
+		return 0
+	}
+	sort.Float64s(vals)
+	idx := int(math.Ceil(q*float64(len(vals)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(vals) {
+		idx = len(vals) - 1
+	}
+	return vals[idx]
 }
 
 // ReadArchive returns recent archived events, newest first.

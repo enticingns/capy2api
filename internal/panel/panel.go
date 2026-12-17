@@ -15,7 +15,6 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -34,9 +33,30 @@ import (
 //go:embed index.html app.js
 var assets embed.FS
 
+// KeyAdmin lets the panel list and replace named API keys. Implemented by
+// server.Server; nil hides the key endpoints.
+type KeyAdmin interface {
+	APIKeys() []config.APIKeySpec
+	SetAPIKeys([]config.APIKeySpec) error
+}
+
+// StatusProvider exposes the server's extended status snapshot (models,
+// sticky sessions, queue, tunnel, rotations) for the overview response.
+type StatusProvider interface {
+	StatusSnapshot() map[string]any
+}
+
+// ModelProvider serves the cached free-model list without taking a pool lease.
+type ModelProvider interface {
+	FreeModels(ctx context.Context) ([]upstream.FreeModel, error)
+}
+
 // Deps is everything the panel needs from the server.
 type Deps struct {
 	APIKey     string
+	Keys       KeyAdmin
+	Status     StatusProvider
+	Models     ModelProvider
 	Store      *store.Store
 	Pool       *pool.Pool
 	Auth       *capyauth.Manager
@@ -94,6 +114,9 @@ func (p *Panel) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /panel/api/logs", p.guard(p.logs))
 	mux.HandleFunc("GET /panel/api/request_metrics", p.guard(p.requestMetrics))
 	mux.HandleFunc("GET /panel/api/request_logs", p.guard(p.requestLogs))
+
+	mux.HandleFunc("GET /panel/api/keys", p.guard(p.getKeys))
+	mux.HandleFunc("POST /panel/api/keys", p.guard(p.saveKeys))
 }
 
 // guard enforces the bearer key with a constant-time comparison.
@@ -172,6 +195,14 @@ type accountView struct {
 	DeviceOnline bool `json:"device_online"`
 	// Warnings are operator-actionable problems that do not block saving.
 	Warnings []string `json:"warnings,omitempty"`
+	// Adaptive/quality fields from the pool entry.
+	AuthInvalid    bool    `json:"auth_invalid,omitempty"`
+	EffectiveLimit int     `json:"effective_limit,omitempty"`
+	P50Ms          float64 `json:"p50_ms,omitempty"`
+	P95Ms          float64 `json:"p95_ms,omitempty"`
+	SuccessRate    float64 `json:"success_rate,omitempty"`
+	Samples        int     `json:"samples,omitempty"`
+	Requests       uint64  `json:"requests,omitempty"`
 }
 
 func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
@@ -222,29 +253,45 @@ func (p *Panel) overview(w http.ResponseWriter, r *http.Request) {
 			v.Fails = e.Fails()
 			v.LastError = e.LastError()
 			v.LastUsed = e.LastUsed()
+			v.AuthInvalid = e.AuthInvalid()
+			v.EffectiveLimit = e.EffectiveLimit()
+			st := e.Stats()
+			v.P50Ms, v.P95Ms = st.P50Ms, st.P95Ms
+			v.SuccessRate, v.Samples, v.Requests = st.SuccessRate, st.Samples, st.Requests
 		}
 		views = append(views, v)
 	}
 
 	free, _ := p.freeModels(r.Context())
 
-	writeJSON(w, http.StatusOK, map[string]any{
+	overview := map[string]any{
 		"service":  "capy2api",
 		"accounts": views,
 		"pool": map[string]any{
 			"loaded":   p.d.Pool.Count(),
 			"strategy": p.d.Cfg.Pool.Strategy,
+			"queue":    p.d.Pool.Stats(),
 		},
 		"models": map[string]any{
 			"ads_only": p.d.Cfg.Models.AdsOnly,
 			"free":     free,
 		},
 		"auth_dir": p.d.Store.Dir(),
-	})
+	}
+	if p.d.Tunnels != nil {
+		overview["worktrees"] = p.d.Tunnels.WorktreeStats()
+	}
+	if p.d.Status != nil {
+		overview["server"] = p.d.Status.StatusSnapshot()
+	}
+	writeJSON(w, http.StatusOK, overview)
 }
 
 // freeModels returns the discovered free set for display; errors are not fatal.
 func (p *Panel) freeModels(ctx context.Context) ([]upstream.FreeModel, error) {
+	if p.d.Models != nil {
+		return p.d.Models.FreeModels(ctx)
+	}
 	l, err := p.d.Pool.Acquire(ctx, nil, "")
 	if err != nil {
 		return nil, err
@@ -528,6 +575,11 @@ func (p *Panel) setEnabled(on bool) http.HandlerFunc {
 			fail(w, http.StatusInternalServerError, "reload_failed", err.Error())
 			return
 		}
+		if on {
+			if e := p.d.Pool.Get(uid); e != nil {
+				e.Revive()
+			}
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "uid": uid, "enabled": on})
 	}
 }
@@ -657,78 +709,20 @@ func (p *Panel) deviceEnroll(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "not_found", "no such account")
 		return
 	}
-	org := acc.DefaultOrg()
-	if org == "" {
-		fail(w, http.StatusBadRequest, "no_org", "account has no organization")
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 120*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), deviceEnrollHTTPTimeout)
 	defer cancel()
 
-	jwt, err := p.d.Auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
+	info, err := p.enrollDevice(ctx, acc, r.URL.Query().Get("name"))
 	if err != nil {
-		fail(w, http.StatusBadGateway, "token_failed", err.Error())
-		return
-	}
-
-	// The device reports a hostname to Capy and it shows up in the account's
-	// device list. Prefer a random one: a shared server hostname would make
-	// every account look identical, and it identifies the host for no benefit.
-	host := devicetunnel.SanitizeName(r.URL.Query().Get("name"))
-	if r.URL.Query().Get("name") == "" && !p.d.Cfg.DeviceTunnel.RandomizeName {
-		if h, herr := os.Hostname(); herr == nil {
-			host = devicetunnel.SanitizeName(h)
-		}
-	}
-	code, err := p.d.Client.StartDeviceCode(ctx, jwt, host, "linux", "x86_64")
-	if err != nil {
-		fail(w, http.StatusBadGateway, "code_failed", err.Error())
-		return
-	}
-	if err := p.d.Client.ApproveDeviceCode(ctx, jwt, org, code.UserCode, host); err != nil {
-		fail(w, http.StatusBadGateway, "approve_failed", err.Error())
-		return
-	}
-
-	interval := time.Duration(code.PollIntervalSeconds) * time.Second
-	if interval < time.Second {
-		interval = 2 * time.Second
-	}
-	deadline := time.Now().Add(60 * time.Second)
-	var enrolled *upstream.DeviceEnrollment
-	for time.Now().Before(deadline) {
-		res, perr := p.d.Client.PollDeviceCode(ctx, jwt, code.DeviceCode)
-		if perr != nil {
-			fail(w, http.StatusBadGateway, "poll_failed", perr.Error())
+		var ee *enrollError
+		if errors.As(err, &ee) {
+			fail(w, ee.status, ee.code, ee.msg)
 			return
 		}
-		switch res.Status {
-		case "approved":
-			enrolled = res
-		case "denied", "expired":
-			fail(w, http.StatusBadGateway, "code_"+res.Status, "绑定码被拒绝或已过期，请重试")
-			return
-		}
-		if enrolled != nil {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			fail(w, http.StatusGatewayTimeout, "poll_timeout", "等待设备批准超时")
-			return
-		case <-time.After(interval):
-		}
-	}
-	if enrolled == nil {
-		fail(w, http.StatusGatewayTimeout, "poll_timeout", "等待设备批准超时")
+		fail(w, http.StatusBadGateway, "enroll_failed", err.Error())
 		return
 	}
-
-	acc.DeviceID = enrolled.DeviceID
-	acc.DeviceName = enrolled.Name
-	acc.DeviceToken = enrolled.Token
-	acc.DeviceOnline = false
-	acc.DeviceCheckedAt = time.Now().UTC()
+	enrolled := info.Enrollment
 	if err := p.d.Store.Save(acc); err != nil {
 		fail(w, http.StatusInternalServerError, "save_failed", err.Error())
 		return
@@ -750,8 +744,8 @@ func (p *Panel) deviceEnroll(w http.ResponseWriter, r *http.Request) {
 		"device_id":      enrolled.DeviceID,
 		"device_name":    enrolled.Name,
 		"online":         false,
-		"user_code":      code.UserCode,
-		"verification":   code.VerificationURL,
+		"user_code":      info.UserCode,
+		"verification":   info.VerificationURL,
 		"device_token":   enrolled.Token != "",
 		"tunnel_started": tunnelStarted,
 		"note":           "设备已注册；若已开启 device_tunnel，网关会立刻建立隧道使其上线",
@@ -943,6 +937,81 @@ func fail(w http.ResponseWriter, status int, code, msg string) {
 	writeJSON(w, status, map[string]any{
 		"error": map[string]string{"code": code, "message": msg},
 	})
+}
+
+// keyView is the masked view of a named API key for the panel.
+type keyView struct {
+	Name          string   `json:"name"`
+	KeyMasked     string   `json:"key_masked"`
+	RPM           int      `json:"rpm,omitempty"`
+	MaxConcurrent int      `json:"max_concurrent,omitempty"`
+	Models        []string `json:"models,omitempty"`
+	Disabled      bool     `json:"disabled,omitempty"`
+}
+
+func maskKey(k string) string {
+	if k == "" {
+		return ""
+	}
+	if len(k) <= 8 {
+		return "…"
+	}
+	return k[:4] + "…" + k[len(k)-4:]
+}
+
+func (p *Panel) getKeys(w http.ResponseWriter, r *http.Request) {
+	if p.d.Keys == nil {
+		fail(w, http.StatusNotImplemented, "keys_unavailable", "key management is not configured")
+		return
+	}
+	specs := p.d.Keys.APIKeys()
+	views := make([]keyView, 0, len(specs))
+	for _, sp := range specs {
+		views = append(views, keyView{
+			Name: sp.Name, KeyMasked: maskKey(sp.Key),
+			RPM: sp.RPM, MaxConcurrent: sp.MaxConcurrent,
+			Models: sp.Models, Disabled: sp.Disabled,
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"keys": views, "writable": p.d.SaveConfig != nil})
+}
+
+type keysRequest struct {
+	Keys []config.APIKeySpec `json:"keys"`
+}
+
+func (p *Panel) saveKeys(w http.ResponseWriter, r *http.Request) {
+	if p.d.Keys == nil {
+		fail(w, http.StatusNotImplemented, "keys_unavailable", "key management is not configured")
+		return
+	}
+	if p.d.SaveConfig == nil {
+		fail(w, http.StatusNotImplemented, "read_only", "config path unknown; start with -config")
+		return
+	}
+	var req keysRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		fail(w, http.StatusBadRequest, "bad_json", err.Error())
+		return
+	}
+	existing := map[string]string{}
+	for _, sp := range p.d.Keys.APIKeys() {
+		existing[sp.Name] = sp.Key
+	}
+	for i := range req.Keys {
+		if strings.TrimSpace(req.Keys[i].Key) == "" {
+			req.Keys[i].Key = existing[strings.TrimSpace(req.Keys[i].Name)]
+		}
+	}
+	if err := p.d.Keys.SetAPIKeys(req.Keys); err != nil {
+		fail(w, http.StatusBadRequest, "invalid_keys", err.Error())
+		return
+	}
+	if err := p.d.SaveConfig(p.d.Cfg); err != nil {
+		fail(w, http.StatusInternalServerError, "save_failed", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "count": len(req.Keys)})
 }
 
 // itoa keeps the import list tidy without pulling fmt into hot paths.

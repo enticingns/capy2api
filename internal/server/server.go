@@ -4,14 +4,19 @@ package server
 import (
 	"context"
 	"encoding/json"
-	"log"
 	"net/http"
+	"path/filepath"
+	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"capy2api/internal/capyauth"
 	"capy2api/internal/config"
+	"capy2api/internal/devicetunnel"
 	"capy2api/internal/pool"
+	"capy2api/internal/publicapi"
+	"capy2api/internal/realtime"
 	"capy2api/internal/reqlog"
 	"capy2api/internal/upstream"
 )
@@ -23,34 +28,93 @@ type Server struct {
 	auth   *capyauth.Manager
 	client *upstream.Client
 	sess   *sessionStore
-
-	modelsMu  sync.Mutex
-	models    []upstream.Model
-	modelsAt  time.Time
-	modelsErr error
-
-	adsMu  sync.Mutex
-	ads    []upstream.FreeModel
-	adsAt  time.Time
-	adsErr error
+	models *modelCache
+	keys   *keyGate
 
 	// reqLog collects per-request metrics. Optional: nil disables tracing.
-	reqLog *reqlog.Recorder
+	reqLog  *reqlog.Recorder
+	tunnels *devicetunnel.Manager
+
+	createdAt time.Time
+	rotations atomic.Uint64
+
+	// Model refresh single-flight state.
+	refreshMu  sync.Mutex
+	refreshing bool
+	refreshCh  chan struct{}
+	refreshErr error
+
+	// Public API clients are cached per org API key so their HTTP transport
+	// (and TLS connections through the proxy) survives across requests.
+	pubMu      sync.Mutex
+	pubClients map[string]*publicapi.Client
+
+	// cacheMu guards asynchronous prompt-cache/context aggregates fed by the
+	// post-turn collector.
+	cacheMu sync.Mutex
+	cache   cacheAggregator
+
+	// Persistent realtime hubs, one per account, shared across requests.
+	rtMu   sync.Mutex
+	rtHubs map[string]*realtime.Hub
+
+	// Prewarmed blank jams (disabled unless upstream.prewarm_jams > 0).
+	pwMu       sync.Mutex
+	pwJams     map[string][]prewarmJam
+	pwCreating map[string]bool
+	pwSeen     map[string]bool
 }
 
 // New builds a Server.
 func New(cfg *config.Config, p *pool.Pool, auth *capyauth.Manager, client *upstream.Client) *Server {
-	return &Server{
-		cfg:    cfg,
-		pool:   p,
-		auth:   auth,
-		client: client,
-		sess:   newSessionStore(cfg.Pool.StickyTTL.Std()),
+	s := &Server{
+		cfg:        cfg,
+		pool:       p,
+		auth:       auth,
+		client:     client,
+		sess:       newSessionStore(cfg.Pool.StickyTTL.Std(), cfg.Pool.SessionMax),
+		models:     newModelCache(modelCacheTTL),
+		keys:       newKeyGate(cfg),
+		pubClients: map[string]*publicapi.Client{},
+		rtHubs:     map[string]*realtime.Hub{},
+		pwJams:     map[string][]prewarmJam{},
+		pwCreating: map[string]bool{},
+		pwSeen:     map[string]bool{},
+		createdAt:  time.Now(),
 	}
+	if cfg.Pool.SessionPersist && cfg.DataDir != "" {
+		s.sess.SetPersistPath(filepath.Join(cfg.DataDir, "sessions.json"))
+	}
+	return s
 }
 
 // SetRequestLog attaches the request recorder. Must be called before Routes.
 func (s *Server) SetRequestLog(r *reqlog.Recorder) { s.reqLog = r }
+
+// SetTunnels attaches the tunnel manager for stats reporting.
+func (s *Server) SetTunnels(m *devicetunnel.Manager) { s.tunnels = m }
+
+// Start launches background maintenance: session sweeping and model refresh.
+// It returns immediately.
+func (s *Server) Start(ctx context.Context) {
+	go s.sess.RunSweeper(ctx)
+	go s.sess.RunPersister(ctx)
+	go s.runModelRefresher(ctx)
+	go s.runTokenWarmer(ctx)
+	go func() {
+		<-ctx.Done()
+		s.rtMu.Lock()
+		hubs := make([]*realtime.Hub, 0, len(s.rtHubs))
+		for _, h := range s.rtHubs {
+			hubs = append(hubs, h)
+		}
+		s.rtHubs = map[string]*realtime.Hub{}
+		s.rtMu.Unlock()
+		for _, h := range hubs {
+			h.Close()
+		}
+	}()
+}
 
 // Routes registers handlers on mux.
 func (s *Server) Routes(mux *http.ServeMux) {
@@ -59,288 +123,74 @@ func (s *Server) Routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /{$}", func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, "/panel/", http.StatusFound)
 	})
-	mux.HandleFunc("POST /v1/chat/completions", s.recordChatRequest(s.handleChat))
+	mux.HandleFunc("POST /v1/chat/completions", s.recordChatRequest(s.keyGuard(s.handleChat)))
+	mux.HandleFunc("POST /v1/messages", s.recordChatRequest(s.keyGuardWith(writeAnthropicErr, s.handleAnthropicMessages)))
+	mux.HandleFunc("POST /v1/messages/count_tokens", s.keyGuardWith(writeAnthropicErr, s.handleAnthropicCountTokens))
+	mux.HandleFunc("POST /v1/responses", s.recordChatRequest(s.keyGuard(s.handleResponses)))
+	mux.HandleFunc("POST /responses", s.recordChatRequest(s.keyGuard(s.handleResponses)))
 	mux.HandleFunc("GET /v1/models", s.handleModels)
+	mux.HandleFunc("GET /v1/models/{model...}", s.handleModelByID)
 	mux.HandleFunc("GET /healthz", s.handleHealthz)
+	mux.HandleFunc("GET /readyz", s.handleReadyz)
 	mux.HandleFunc("GET /status", s.handleStatus)
+	mux.HandleFunc("GET /metrics", s.handleMetrics)
 }
 
-func (s *Server) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, http.StatusOK, map[string]any{
-		"service":  "capy2api",
-		"accounts": s.pool.Count(),
-		"ok":       s.pool.Count() > 0,
-	})
+// keyGuard authenticates the caller, applies per-key rate/concurrency limits,
+// and puts the identity on the request context. Registered only around the
+// chat endpoint; the other admin endpoints call authorize directly.
+func (s *Server) keyGuard(next http.HandlerFunc) http.HandlerFunc {
+	return s.keyGuardWith(writeErr, next)
 }
 
-// handleStatus returns the pool snapshot (admin surface).
-func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
-	if !s.authorize(r) {
-		writeErr(w, http.StatusUnauthorized, "invalid_api_key", "invalid api key")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{
-		"accounts": s.pool.Snap(),
-	})
-}
-
-// modelPolicy decides which models the gateway serves.
-//
-// Priority:
-//  1. models.allow (manual override) 鈥?when non-empty it is authoritative.
-//  2. models.ads_only (default true) 鈥?the discovered free set.
-//  3. otherwise pass everything through.
-//
-// models.allow_unknown bypasses the restriction in all cases.
-func (s *Server) modelAllowed(ctx context.Context, id string) bool {
-	if s.cfg.Models.AllowUnknown {
-		return true
-	}
-	if len(s.cfg.Models.Allow) > 0 {
-		for _, a := range s.cfg.Models.Allow {
-			if a == id {
-				return true
+// keyGuardWith is keyGuard with a protocol-specific error writer so a client
+// speaking Anthropic Messages does not receive an OpenAI-shaped auth error.
+func (s *Server) keyGuardWith(emitErr func(http.ResponseWriter, int, string, string), next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		id, ok := s.keys.authenticate(r)
+		if !ok {
+			if tr := traceFrom(r.Context()); tr != nil {
+				tr.setError("invalid_api_key")
 			}
+			emitErr(w, http.StatusUnauthorized, "invalid_api_key", "invalid api key")
+			return
 		}
-		return false
-	}
-	if !s.cfg.Models.AdsOnly {
-		return true
-	}
-	free, err := s.freeModels(ctx)
-	if err != nil || len(free) == 0 {
-		// Discovery failed: fail open rather than lock every client out.
-		return true
-	}
-	for _, f := range free {
-		if f.ID == id {
-			return true
+		if id.state != nil {
+			ok, code, retry := id.state.admit(time.Now())
+			if !ok {
+				if retry > 0 {
+					w.Header().Set("Retry-After", strconv.Itoa(retry))
+				}
+				if tr := traceFrom(r.Context()); tr != nil {
+					tr.setError(code)
+					tr.setKey(id.name)
+				}
+				emitErr(w, http.StatusTooManyRequests, code,
+					"api key limit exceeded; retry after "+strconv.Itoa(retry)+"s")
+				return
+			}
+			defer id.state.release()
 		}
-	}
-	return false
-}
-
-// freeModels returns the cached free-model set, refreshing it when stale.
-func (s *Server) freeModels(ctx context.Context) ([]upstream.FreeModel, error) {
-	s.adsMu.Lock()
-	if len(s.ads) > 0 && time.Since(s.adsAt) < 10*time.Minute {
-		out := s.ads
-		s.adsMu.Unlock()
-		return out, nil
-	}
-	s.adsMu.Unlock()
-
-	l, err := s.pool.Acquire(ctx, nil, "")
-	if err != nil {
-		s.adsMu.Lock()
-		defer s.adsMu.Unlock()
-		return s.ads, err
-	}
-	defer l.Release()
-
-	acc := l.Acc
-	jwt, err := s.auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
-	if err != nil {
-		l.NoteResult(err)
-		s.adsMu.Lock()
-		defer s.adsMu.Unlock()
-		return s.ads, err
-	}
-	free, err := s.client.ListFreeModels(ctx, jwt, acc.DefaultOrg())
-	l.NoteResult(err)
-
-	s.adsMu.Lock()
-	defer s.adsMu.Unlock()
-	if len(free) > 0 {
-		s.ads = free
-		s.adsAt = time.Now()
-		s.adsErr = err
-		return free, err
-	}
-	if err != nil {
-		s.adsErr = err
-	}
-	return s.ads, err
-}
-
-// handleModels serves the model list.
-//
-// With ads_only on (the default) this returns Capy's free tiers 鈥?the ad-
-// supported models plus the zero-priced ones 鈥?and nothing else, which is the
-// whole point of this gateway.
-func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
-	if !s.authorize(r) {
-		writeErr(w, http.StatusUnauthorized, "invalid_api_key", "invalid api key")
-		return
-	}
-	hidden := map[string]bool{}
-	for _, h := range s.cfg.Models.Hidden {
-		hidden[h] = true
-	}
-	created := s.modelsCreated()
-
-	// Manual override list.
-	if len(s.cfg.Models.Allow) > 0 {
-		data := make([]map[string]any, 0, len(s.cfg.Models.Allow))
-		for _, id := range s.cfg.Models.Allow {
-			if hidden[id] {
-				continue
-			}
-			data = append(data, map[string]any{
-				"id": id, "object": "model", "created": created, "owned_by": "capy",
-			})
+		if tr := traceFrom(r.Context()); tr != nil {
+			tr.setKey(id.name)
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
-		return
+		ctx := context.WithValue(r.Context(), keyCtxKey{}, id)
+		next(w, r.WithContext(ctx))
 	}
-
-	// Discovered free set.
-	if s.cfg.Models.AdsOnly {
-		free, err := s.freeModels(r.Context())
-		if err != nil && len(free) == 0 {
-			log.Printf("models: free discovery failed, serving default only: %v", err)
-			if s.cfg.Upstream.DefaultModel != "" {
-				free = []upstream.FreeModel{{ID: s.cfg.Upstream.DefaultModel, Name: s.cfg.Upstream.DefaultModel}}
-			}
-		}
-		data := make([]map[string]any, 0, len(free))
-		for _, f := range free {
-			if hidden[f.ID] {
-				continue
-			}
-			obj := map[string]any{
-				"id": f.ID, "object": "model", "created": created, "owned_by": "capy",
-				"name": f.Name,
-			}
-			if f.Ads {
-				obj["tier"] = "free-ads"
-			} else {
-				obj["tier"] = "free"
-			}
-			if f.Provider != "" {
-				obj["provider"] = f.Provider
-			}
-			data = append(data, obj)
-		}
-		writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
-		return
-	}
-
-	// Pass-through catalogue.
-	catalog, err := s.catalog(r.Context())
-	if err != nil && len(catalog) == 0 && s.cfg.Upstream.DefaultModel != "" {
-		catalog = []upstream.Model{{ID: s.cfg.Upstream.DefaultModel}}
-	}
-	data := make([]map[string]any, 0, len(catalog))
-	for _, m := range catalog {
-		if hidden[m.ID] {
-			continue
-		}
-		data = append(data, map[string]any{
-			"id": m.ID, "object": "model", "created": created, "owned_by": "capy", "name": m.Name,
-		})
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"object": "list", "data": data})
 }
 
 func (s *Server) modelsCreated() int64 {
-	s.modelsMu.Lock()
-	defer s.modelsMu.Unlock()
-	if s.modelsAt.IsZero() {
-		return time.Now().Unix()
-	}
-	return s.modelsAt.Unix()
+	return s.createdAt.Unix()
 }
 
-// catalog returns the cached model list, refreshing it when stale.
-func (s *Server) catalog(ctx context.Context) ([]upstream.Model, error) {
-	s.modelsMu.Lock()
-	if len(s.models) > 0 && time.Since(s.modelsAt) < 10*time.Minute {
-		out := s.models
-		s.modelsMu.Unlock()
-		return out, nil
-	}
-	s.modelsMu.Unlock()
-
-	// Fetch with whichever account we can lease.
-	l, err := s.pool.Acquire(ctx, nil, "")
-	if err != nil {
-		s.modelsMu.Lock()
-		defer s.modelsMu.Unlock()
-		return s.models, err
-	}
-	defer l.Release()
-
-	acc := l.Acc
-	jwt, err := s.auth.SessionJWT(ctx, acc.UID, acc.SessionID, acc.ClientJWT)
-	if err != nil {
-		l.NoteResult(err)
-		s.modelsMu.Lock()
-		defer s.modelsMu.Unlock()
-		return s.models, err
-	}
-	models, err := s.client.ListModels(ctx, jwt)
-	l.NoteResult(err)
-
-	s.modelsMu.Lock()
-	defer s.modelsMu.Unlock()
-	if err == nil {
-		s.models = models
-		s.modelsAt = time.Now()
-		s.modelsErr = nil
-	} else {
-		s.modelsErr = err
-	}
-	return s.models, err
+// authorize accepts the legacy key or any enabled named key (no limits).
+func (s *Server) authorize(r *http.Request) bool {
+	_, ok := s.keys.authenticate(r)
+	return ok
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-// sessionStore binds a chat key to a Capy jam for stickiness.
-type sessionStore struct {
-	ttl time.Duration
-	mu  sync.Mutex
-	m   map[string]*sessEntry
-}
-
-type sessEntry struct {
-	sess      *chatSession
-	expiresAt time.Time
-}
-
-func newSessionStore(ttl time.Duration) *sessionStore {
-	if ttl <= 0 {
-		ttl = 30 * time.Minute
-	}
-	return &sessionStore{ttl: ttl, m: map[string]*sessEntry{}}
-}
-
-func (ss *sessionStore) get(key string) *chatSession {
-	if key == "" {
-		return nil
-	}
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	e, ok := ss.m[key]
-	if !ok {
-		return nil
-	}
-	if time.Now().After(e.expiresAt) {
-		delete(ss.m, key)
-		return nil
-	}
-	return e.sess
-}
-
-func (ss *sessionStore) put(key string, s *chatSession) {
-	if key == "" || s == nil {
-		return
-	}
-	ss.mu.Lock()
-	defer ss.mu.Unlock()
-	ss.m[key] = &sessEntry{sess: s, expiresAt: time.Now().Add(ss.ttl)}
 }

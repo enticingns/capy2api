@@ -184,7 +184,7 @@ func (p *Panel) loginPassword(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusBadRequest, "missing_password", "请输入密码")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), deviceEnrollHTTPTimeout)
 	defer cancel()
 
 	res, err := p.d.Auth.StartPassword(ctx, email, req.Password)
@@ -216,9 +216,16 @@ func (p *Panel) finishLogin(w http.ResponseWriter, r *http.Request, ctx context.
 		fail(w, http.StatusInternalServerError, "reload_failed", err.Error())
 		return
 	}
+	// Login is considered successful once the account is saved. When the org
+	// has no usable device yet, attempt to enroll one automatically; failure
+	// becomes a warning instead of failing the sign-in.
+	deviceEnrolled, tunnelStarted, warnings := p.autoEnrollOnLogin(ctx, acc)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "uid": acc.UID, "email": acc.Email,
 		"org_ids": acc.OrgIDs, "device_id": acc.DeviceID,
+		"device_enrolled": deviceEnrolled,
+		"tunnel_started":  tunnelStarted,
+		"warnings":        warnings,
 	})
 }
 
@@ -234,7 +241,7 @@ func (p *Panel) loginVerify(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusNotFound, "login_not_found", "登录会话不存在或已过期，请重新发送验证码")
 		return
 	}
-	ctx, cancel := context.WithTimeout(r.Context(), 60*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), deviceEnrollHTTPTimeout)
 	defer cancel()
 
 	res, err := p.d.Auth.AttemptFirstFactor(ctx, pend.AttemptID, pend.ClientJWT, req.Code)

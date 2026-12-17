@@ -68,15 +68,25 @@ func main() {
 	srv.SetRequestLog(reqLog)
 
 	// Hold a device tunnel per account that has one, so Capy considers those
-	// devices online and will run threads on them.
+	// devices online and will run threads on them. Tunnel connectivity is fed
+	// into the pool so an offline device leaves rotation immediately and a
+	// reconnect puts it back without waiting for a breaker to expire.
 	tunnels := devicetunnel.NewManager(cfg)
+	tunnels.SetOnChange(func(uid string, online bool) {
+		p.SetDeviceOnline(uid, online)
+	})
+	srv.SetTunnels(tunnels)
+	rootCtx, rootCancel := context.WithCancel(context.Background())
+	defer rootCancel()
 	accounts, _ := st.List()
-	tunnels.Start(context.Background(), accounts)
+	tunnels.Start(rootCtx, accounts)
 	defer tunnels.Stop()
 	if cfg.DeviceTunnel.Enabled {
-		log.Printf("device tunnel: enabled (allow_bash=%v, worktree_base=%s)",
-			cfg.DeviceTunnel.AllowBash, cfg.DeviceTunnel.WorktreeBase)
+		log.Printf("device tunnel: enabled (allow_bash=%v, worktree_base=%s, worktree_ttl=%s, worktree_max_mb=%d)",
+			cfg.DeviceTunnel.AllowBash, cfg.DeviceTunnel.WorktreeBase,
+			cfg.DeviceTunnel.WorktreeTTL.Std(), cfg.DeviceTunnel.WorktreeMaxMB)
 	}
+	srv.Start(rootCtx)
 
 	// The panel writes config back to the path we loaded it from, so a policy
 	// change survives a restart. With -config="" that pointer is nil and the
@@ -91,6 +101,9 @@ func main() {
 		Logs:       logRing,
 		RequestLog: reqLog,
 		APIKey:     cfg.APIKey,
+		Keys:       srv,
+		Status:     srv,
+		Models:     srv,
 		Store:      st,
 		Pool:       p,
 		Auth:       authMgr,

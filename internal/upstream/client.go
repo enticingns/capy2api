@@ -29,9 +29,9 @@ import (
 	"io"
 	"net/http"
 	"strings"
-	"time"
 
 	"capy2api/internal/config"
+	"capy2api/internal/netutil"
 )
 
 // Client dials api.capy.ai with a bearer session JWT.
@@ -54,15 +54,8 @@ func NewClient(cfg *config.Config) *Client {
 		cfg:      cfg,
 		clientID: id,
 		http: &http.Client{
-			Timeout: 0, // stream responses are long-lived; per-request ctx governs
-			Transport: &http.Transport{
-				Proxy:                 http.ProxyFromEnvironment,
-				MaxIdleConns:          100,
-				IdleConnTimeout:       90 * time.Second,
-				TLSHandshakeTimeout:   cfg.Upstream.HeaderTimeout.Std(),
-				ResponseHeaderTimeout: cfg.Upstream.HeaderTimeout.Std(),
-				ExpectContinueTimeout: 1 * time.Second,
-			},
+			Timeout:   0, // stream responses are long-lived; per-request ctx governs
+			Transport: netutil.NewTransport(cfg.Upstream.HeaderTimeout.Std()),
 		},
 	}
 }
@@ -584,28 +577,107 @@ type DeviceTarget struct {
 	Workspace map[string]any `json:"workspace"`
 }
 
+type turnEffortKey struct{}
+
+// WithEffort maps a request hint to a known model's supported levels.
+// Unknown models and unrecognized hints keep the configured fallback.
+func WithEffort(ctx context.Context, model, e string) context.Context {
+	e = strings.ToLower(strings.TrimSpace(e))
+	if e == "" {
+		return ctx
+	}
+	switch e {
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+	default:
+		return ctx
+	}
+	switch model {
+	case "particle/particle-1":
+		switch e {
+		case "xhigh", "max":
+			e = "high"
+		case "low", "medium", "high":
+		default:
+			e = "low"
+		}
+	case "deepseek/deepseek-v4.1-flash-ads", "zai/glm-5.3-flash-ads":
+		switch e {
+		case "xhigh", "max":
+			e = "max"
+		case "medium", "high":
+			e = "high"
+		default:
+			e = "low"
+		}
+	default:
+		return ctx
+	}
+	return context.WithValue(ctx, turnEffortKey{}, e)
+}
+
+// TurnMode returns the request override or the configured default.
+func TurnMode(ctx context.Context, fallback string) string {
+	if e, ok := ctx.Value(turnEffortKey{}).(string); ok {
+		return e
+	}
+	return strings.TrimSpace(fallback)
+}
+func (c *Client) turnSelection(ctx context.Context, model string) map[string]any {
+	if model == "" {
+		return nil
+	}
+	var reasoning any
+	if mode := TurnMode(ctx, c.cfg.Upstream.ReasoningMode); mode != "" {
+		reasoning = mode
+	}
+	return map[string]any{
+		"modelId":       model,
+		"reasoningMode": reasoning,
+		"modes":         nil,
+	}
+}
+
 // CreateJam opens a thread and posts its first message.
 //
 // deviceID may be empty, in which case the request omits the device binding and
 // Capy decides where to run it (cloud machine). Pass the account's own device
 // id to run on the machine the account is logged into, which is what the
 // desktop client does.
-func (c *Client) CreateJam(ctx context.Context, jwt, orgID, deviceID, text, model string) (*Jam, error) {
-	modelSel := map[string]any{
-		"modelId":       model,
-		"reasoningMode": nil,
-		"modes":         nil,
-	}
-	if model == "" {
-		modelSel = nil
+func (c *Client) CreateJam(ctx context.Context, jwt, orgID, deviceID, text, model, title string) (*Jam, error) {
+	return c.CreateJamWithID(ctx, jwt, orgID, deviceID, text, model, title, "")
+}
+
+// MessageFile references a file already uploaded through the public API.
+// The desktop app's jam/message endpoints require the full attachment
+// descriptor (mediaType, sizeBytes), not just the public API's {fileId,name}.
+type MessageFile struct {
+	FileID    string `json:"fileId"`
+	Name      string `json:"name"`
+	MediaType string `json:"mediaType,omitempty"`
+	SizeBytes int64  `json:"sizeBytes,omitempty"`
+}
+
+// CreateJamWithID is CreateJam with a caller-supplied jam id. Capy accepts
+// client-generated ids, which lets the gateway pre-subscribe the realtime
+// scope before the create request reaches Capy. Optional files attach to the
+// jam's first message.
+func (c *Client) CreateJamWithID(ctx context.Context, jwt, orgID, deviceID, text, model, title, jamID string, files ...MessageFile) (*Jam, error) {
+	modelSel := c.turnSelection(ctx, model)
+	if jamID == "" {
+		jamID = NewJamID()
 	}
 	payload := NewJamRequest{
-		JamID:     NewJamID(),
+		JamID:     jamID,
 		RequestID: NewULID(),
-		Title:     nil,
 		Message:   text,
 		Model:     modelSel,
 		ClientKey: newUUID(),
+	}
+	if len(files) > 0 {
+		payload.Files = files
+	}
+	if t := strings.TrimSpace(title); t != "" {
+		payload.Title = &t
 	}
 	if deviceID != "" {
 		payload.Device = &DeviceTarget{
@@ -649,20 +721,24 @@ const (
 //
 // A null model means "use the thread's current model"; an object overrides it
 // for this message only.
-func (c *Client) SendMessage(ctx context.Context, jwt, orgID, jamID, text, model, delivery string) error {
+func (c *Client) SendMessage(ctx context.Context, jwt, orgID, jamID, text, model, delivery string, files ...MessageFile) error {
 	if delivery == "" {
 		delivery = c.cfg.Upstream.DefaultDelivery
 	}
 	var modelVal any // nil -> JSON null
 	if model != "" {
-		modelVal = map[string]any{"modelId": model}
+		modelVal = c.turnSelection(ctx, model)
+	}
+	var filesVal any // nil -> JSON null
+	if len(files) > 0 {
+		filesVal = files
 	}
 	payload := map[string]any{
 		"text":      text,
 		"mentions":  []any{},
 		"model":     modelVal,
 		"delivery":  delivery,
-		"files":     nil,
+		"files":     filesVal,
 		"clientKey": newUUID(),
 		"editOf":    nil,
 		"switchTo":  nil,
@@ -795,6 +871,55 @@ type AssistantPayload struct {
 		ModelID         string `json:"modelId"`
 		ProviderModelID string `json:"providerModelId"`
 	} `json:"model"`
+	CreatedAt string `json:"createdAt,omitempty"`
+	Usage     *Usage `json:"usage,omitempty"`
+}
+
+// Usage is the token accounting Capy attaches to committed assistant events.
+// Not every event carries it (public SSE transcript frames omit it), so the
+// gateway reads it lazily from the app API after the turn.
+type Usage struct {
+	InputTokens      int `json:"inputTokens"`
+	OutputTokens     int `json:"outputTokens"`
+	CacheReadTokens  int `json:"cacheReadTokens"`
+	CacheWriteTokens int `json:"cacheWriteTokens"`
+	ReasoningTokens  int `json:"reasoningTokens"`
+}
+
+// ContextUsage is GET /orgs/{org}/jams/{jam}/events/context-usage.
+type ContextUsage struct {
+	UsedTokens       int              `json:"usedTokens"`
+	BudgetTokens     int              `json:"budgetTokens"`
+	Bound            string           `json:"bound"`
+	Segments         []ContextSegment `json:"segments"`
+	ModelID          string           `json:"modelId"`
+	CompactAtTokens  int              `json:"compactAtTokens"`
+	WindowTokens     int              `json:"windowTokens"`
+	BaseWindowTokens int              `json:"baseWindowTokens"`
+}
+
+// ContextSegment is one labelled slice of the context budget.
+type ContextSegment struct {
+	Key    string `json:"key"`
+	Tokens int    `json:"tokens"`
+}
+
+// GetContextUsage reads the jam's current context accounting and segment
+// breakdown. Called asynchronously after a turn, never on the response path.
+func (c *Client) GetContextUsage(ctx context.Context, jwt, orgID, jamID string) (*ContextUsage, error) {
+	path := fmt.Sprintf("/orgs/%s/jams/%s/events/context-usage", orgID, jamID)
+	st, body, err := c.do(ctx, http.MethodGet, path, jwt, nil)
+	if err != nil {
+		return nil, err
+	}
+	if st != http.StatusOK {
+		return nil, statusErr("GET "+path, st, body)
+	}
+	out := &ContextUsage{}
+	if err := json.Unmarshal(body, out); err != nil {
+		return nil, fmt.Errorf("parse context usage: %w", err)
+	}
+	return out, nil
 }
 
 // ToolMessageUser is the tool the agent calls to say something to the user.
