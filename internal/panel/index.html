@@ -253,12 +253,12 @@
     <table>
       <thead>
         <tr>
-          <th>时间</th><th>状态</th><th>模型</th><th>账号</th>
-          <th>耗时</th><th>首字节</th><th>字节</th><th>来源</th>
+          <th>时间</th><th>状态</th><th>会话</th><th>模型</th><th>账号</th>
+          <th>耗时</th><th>首字 / 正文</th><th>缓存 / 上下文</th><th>字节</th><th>来源</th>
         </tr>
       </thead>
       <tbody id="recentBody">
-        <tr><td colspan="8" class="muted">暂无请求</td></tr>
+        <tr><td colspan="10" class="muted">暂无请求</td></tr>
       </tbody>
     </table>
   </section>
@@ -323,6 +323,18 @@
           <tr><td colspan="6" class="muted">点「查询」读取归档</td></tr>
         </tbody>
       </table>
+    </div>
+  </section>
+
+  <section>
+    <h2>API Keys</h2>
+    <div class="pad">
+      <p class="muted" style="font-size:12px;margin:0 0 8px">
+        每行一个：名称 | 密钥（留空保持原值） | RPM（0 不限） | 最大并发（0 不限） | 模型白名单（逗号分隔，空=全部） | disabled（true/false）。
+        当前：<span id="keysMasked">加载中…</span>
+      </p>
+      <textarea id="keysList" style="min-height:90px" placeholder="client-a | sk-capy-... | 60 | 4 | deepseek/*,zai/* | false"></textarea>
+      <div style="margin-top:12px"><button id="saveKeysBtn" class="primary">保存 API Keys</button></div>
     </div>
   </section>
 

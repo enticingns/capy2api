@@ -53,7 +53,9 @@ func TestTranscriptForIncludesHistory(t *testing.T) {
 	}
 }
 
-// A reused thread already has the history; resending it would duplicate context.
+// A reused thread already has history, system prompt, and directive. Sending
+// only the newest user message avoids duplicating large agent instructions
+// every turn.
 func TestLatestTurnExcludesHistory(t *testing.T) {
 	msgs := []chatMessage{
 		msg("system", "SYS"),
@@ -61,27 +63,24 @@ func TestLatestTurnExcludesHistory(t *testing.T) {
 		msg("assistant", "first answer"),
 		msg("user", "second question"),
 	}
-	got := latestTurn(msgs, "")
+	got := latestTurn(msgs)
 	if !strings.Contains(got, "second question") {
 		t.Errorf("latestTurn lost the newest user message: %q", got)
 	}
-	if !strings.Contains(got, "SYS") {
-		t.Errorf("latestTurn lost the system prompt: %q", got)
-	}
-	for _, unwanted := range []string{"first question", "first answer"} {
+	for _, unwanted := range []string{"SYS", "first question", "first answer"} {
 		if strings.Contains(got, unwanted) {
-			t.Errorf("latestTurn resent earlier turns (%q): %q", unwanted, got)
+			t.Errorf("latestTurn resent earlier context (%q): %q", unwanted, got)
 		}
 	}
 }
 
-func TestDirectivePrepended(t *testing.T) {
+func TestDirectivePrependedOnFreshTranscript(t *testing.T) {
 	msgs := []chatMessage{msg("user", "hello")}
-	withDirective := latestTurn(msgs, plainTextInstruction)
+	withDirective := transcriptFor(msgs, plainTextInstruction)
 	if !strings.HasPrefix(withDirective, plainTextInstruction) {
 		t.Errorf("directive was not prepended: %q", withDirective)
 	}
-	without := latestTurn(msgs, "")
+	without := transcriptFor(msgs, "")
 	if strings.Contains(without, "Do not call tools") {
 		t.Errorf("directive appeared when disabled: %q", without)
 	}

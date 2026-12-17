@@ -35,6 +35,7 @@ import (
 	"time"
 
 	"capy2api/internal/config"
+	"capy2api/internal/netutil"
 )
 
 // Manager refreshes session JWTs, single-flight per account.
@@ -42,9 +43,10 @@ type Manager struct {
 	cfg    *config.Config
 	client *http.Client
 
-	mu       sync.Mutex
-	session  map[string]*cached // uid -> cached session jwt
-	inflight map[string]*sync.Mutex
+	mu         sync.Mutex
+	session    map[string]*cached // uid -> cached session jwt
+	inflight   map[string]*sync.Mutex
+	refreshing map[string]bool // uid -> async prewarm refresh in progress
 }
 
 type cached struct {
@@ -57,18 +59,71 @@ func NewManager(cfg *config.Config) *Manager {
 	return &Manager{
 		cfg: cfg,
 		client: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:   30 * time.Second,
+			Transport: netutil.NewTransport(30 * time.Second),
 		},
-		session:  map[string]*cached{},
-		inflight: map[string]*sync.Mutex{},
+		session:    map[string]*cached{},
+		inflight:   map[string]*sync.Mutex{},
+		refreshing: map[string]bool{},
 	}
 }
 
-// SessionJWT returns a valid session JWT for the account, refreshing when
-// within 5 minutes of expiry. Refresh is single-flight per account.
+// Clerk session JWTs expire in about 60 seconds, so cache freshness must be a
+// few seconds, not minutes. A stale token check of 5 minutes never passes and
+// turns every API call into a fresh Clerk round trip (0.6-3s over the proxy).
+const (
+	tokenUseMargin     = 8 * time.Second
+	tokenPrewarmMargin = 20 * time.Second
+)
+
+// SessionJWT returns a valid session JWT for the account. A still-usable token
+// is returned immediately; when its remaining lifetime enters the prewarm
+// window a background single-flight refresh starts so the request path never
+// blocks on Clerk until the token is truly about to expire. Only when no
+// usable token exists does the call wait for a refresh.
 func (m *Manager) SessionJWT(ctx context.Context, uid, sessionID, clientJWT string) (string, error) {
 	m.mu.Lock()
-	if c, ok := m.session[uid]; ok && time.Until(c.expiry) > 5*time.Minute {
+	if c, ok := m.session[uid]; ok {
+		remaining := time.Until(c.expiry)
+		if remaining > tokenUseMargin {
+			jwt := c.jwt
+			needRefresh := remaining <= tokenPrewarmMargin && !m.refreshing[uid]
+			if needRefresh {
+				m.refreshing[uid] = true
+			}
+			m.mu.Unlock()
+			if needRefresh {
+				go m.asyncRefresh(uid, sessionID, clientJWT)
+			}
+			return jwt, nil
+		}
+	}
+	m.mu.Unlock()
+	return m.ensure(ctx, uid, sessionID, clientJWT, tokenUseMargin)
+}
+
+func (m *Manager) asyncRefresh(uid, sessionID, clientJWT string) {
+	defer func() {
+		m.mu.Lock()
+		delete(m.refreshing, uid)
+		m.mu.Unlock()
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	_, _ = m.ensure(ctx, uid, sessionID, clientJWT, tokenPrewarmMargin)
+}
+
+// Prewarm refreshes the session JWT only when its remaining lifetime is at or
+// below tokenPrewarmMargin. A background ticker calls it so request paths find
+// a fresh token in cache instead of paying the Clerk round trip inline.
+func (m *Manager) Prewarm(ctx context.Context, uid, sessionID, clientJWT string) error {
+	_, err := m.ensure(ctx, uid, sessionID, clientJWT, tokenPrewarmMargin)
+	return err
+}
+
+func (m *Manager) ensure(ctx context.Context, uid, sessionID, clientJWT string, margin time.Duration) (string, error) {
+	m.mu.Lock()
+	if c, ok := m.session[uid]; ok && time.Until(c.expiry) > margin {
 		jwt := c.jwt
 		m.mu.Unlock()
 		return jwt, nil
@@ -85,7 +140,7 @@ func (m *Manager) SessionJWT(ctx context.Context, uid, sessionID, clientJWT stri
 
 	// Re-check under the lock: another goroutine may have refreshed.
 	m.mu.Lock()
-	if c, ok := m.session[uid]; ok && time.Until(c.expiry) > 5*time.Minute {
+	if c, ok := m.session[uid]; ok && time.Until(c.expiry) > margin {
 		jwt := c.jwt
 		m.mu.Unlock()
 		return jwt, nil
@@ -107,6 +162,7 @@ func (m *Manager) SessionJWT(ctx context.Context, uid, sessionID, clientJWT stri
 func (m *Manager) Invalidate(uid string) {
 	m.mu.Lock()
 	delete(m.session, uid)
+	delete(m.refreshing, uid)
 	m.mu.Unlock()
 }
 

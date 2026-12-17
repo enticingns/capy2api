@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -119,7 +120,7 @@ func (r *Runtime) dispatch(ctx context.Context, st *stream) map[string]any {
 	case "worktree_ensure":
 		return r.worktreeEnsure(inv.Params)
 	case "worktree_list":
-		return ok(map[string]any{"kind": "worktree_list", "entries": []any{}})
+		return r.worktreeList(inv.Params)
 	case "volume_landed":
 		return r.volumeLanded(inv.Params)
 	case "volume_probe":
@@ -159,7 +160,99 @@ func (r *Runtime) worktreeEnsure(params map[string]any) map[string]any {
 	if err := os.MkdirAll(resolved, 0o755); err != nil {
 		return fileFailure(err)
 	}
+	r.mu.Lock()
+	r.worktrees[resolved] = worktreeRecord{root: resolved, createdJamID: str(params, "createdJamId")}
+	r.mu.Unlock()
 	return ok(map[string]any{"root": resolved, "created": created, "checkouts": []any{}})
+}
+
+func (r *Runtime) worktreeList(params map[string]any) map[string]any {
+	roots, rootsFiltered := stringSet(params["roots"])
+	activeRoots, _ := stringSet(params["activeRoots"])
+	dirty := true
+	if v, ok := params["dirty"].(bool); ok {
+		dirty = v
+	}
+
+	r.mu.Lock()
+	known := make(map[string]worktreeRecord, len(r.worktrees))
+	for k, v := range r.worktrees {
+		known[k] = v
+	}
+	r.mu.Unlock()
+
+	// Include requested roots that exist on disk even if this process did not
+	// create them (for example after a restart), mirroring what the desktop
+	// reports from its workspace store.
+	candidates := map[string]worktreeRecord{}
+	for root, rec := range known {
+		if rootsFiltered && !roots[root] {
+			continue
+		}
+		candidates[root] = rec
+	}
+	if rootsFiltered {
+		for root := range roots {
+			if _, ok := candidates[root]; ok {
+				continue
+			}
+			resolved, err := resolveIn(r.opts.WorktreeBase, root)
+			if err != nil {
+				continue
+			}
+			if info, statErr := os.Stat(resolved); statErr == nil && info.IsDir() {
+				candidates[resolved] = worktreeRecord{root: resolved}
+			}
+		}
+	}
+
+	paths := make([]string, 0, len(candidates))
+	for root := range candidates {
+		paths = append(paths, root)
+	}
+	sort.Strings(paths)
+	entries := make([]map[string]any, 0, len(paths))
+	for _, root := range paths {
+		rec := candidates[root]
+		state := "missing"
+		if info, err := os.Stat(root); err == nil && info.IsDir() {
+			if activeRoots[root] {
+				state = "active"
+			} else {
+				state = "unused"
+			}
+		}
+		entry := map[string]any{
+			"root":      root,
+			"state":     state,
+			"commit":    "",
+			"dirty":     map[string]any{"modified": 0, "untracked": 0},
+			"checkouts": []any{},
+		}
+		if rec.createdJamID != "" {
+			entry["createdJamId"] = rec.createdJamID
+		}
+		entries = append(entries, entry)
+	}
+	res := map[string]any{"kind": "worktree_list", "entries": entries}
+	if !dirty {
+		res["dirtySkipped"] = true
+	}
+	return ok(res)
+}
+
+func stringSet(v any) (map[string]bool, bool) {
+	list, ok := v.([]any)
+	if !ok {
+		return map[string]bool{}, false
+	}
+	out := make(map[string]bool, len(list))
+	for _, item := range list {
+		if s, ok := item.(string); ok && s != "" {
+			out[s] = true
+		}
+	}
+	return out, true
 }
 
 func (r *Runtime) volumeLanded(params map[string]any) map[string]any {
@@ -325,6 +418,15 @@ func (r *Runtime) writeHandler(params map[string]any, base string) map[string]an
 		return fail("MachineServer.Refused", err.Error())
 	}
 	content := str(params, "content")
+	additional := int64(len(content))
+	if info, serr := os.Stat(file); serr == nil {
+		additional -= info.Size()
+	}
+	if additional > 0 {
+		if err := r.checkQuota(additional); err != nil {
+			return fail("MachineServer.QuotaExceeded", err.Error())
+		}
+	}
 	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		return fileFailure(err)
 	}
@@ -365,6 +467,12 @@ func (r *Runtime) editHandler(params map[string]any, base string) map[string]any
 		n = -1
 	}
 	updated := strings.Replace(text, oldStr, newStr, n)
+	delta := int64(len(updated) - len(text))
+	if delta > 0 {
+		if err := r.checkQuota(delta); err != nil {
+			return fail("MachineServer.QuotaExceeded", err.Error())
+		}
+	}
 	if err := os.WriteFile(file, []byte(updated), 0o644); err != nil {
 		return fileFailure(err)
 	}
@@ -400,12 +508,20 @@ func (r *Runtime) fileWriteHandler(params map[string]any, base string) map[strin
 	}
 	content := str(params, "content")
 	var currentSha string
+	var existingSize int64
 	if b, readErr := os.ReadFile(file); readErr == nil {
 		sum := sha256.Sum256(b)
 		currentSha = hex.EncodeToString(sum[:])
+		existingSize = int64(len(b))
 	}
 	if baseSha := str(params, "baseSha"); baseSha != "" && baseSha != currentSha {
 		return ok(map[string]any{"kind": "conflict", "currentSha": currentSha, "isError": false})
+	}
+	delta := int64(len(content)) - existingSize
+	if delta > 0 {
+		if err := r.checkQuota(delta); err != nil {
+			return fail("MachineServer.QuotaExceeded", err.Error())
+		}
 	}
 	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
 		return fileFailure(err)

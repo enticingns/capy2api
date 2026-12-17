@@ -59,6 +59,12 @@ type Options struct {
 	Arch     string
 	// WorktreeBase is the only directory tree file handlers may touch.
 	WorktreeBase string
+	// WorktreeMaxBytes caps the total bytes stored under the quota root;
+	// writes that would exceed it are refused. 0 disables the cap.
+	WorktreeMaxBytes int64
+	// WorktreeQuotaBase is the root measured against WorktreeMaxBytes. When
+	// empty, WorktreeBase itself is measured (single-account/simple tests).
+	WorktreeQuotaBase string
 	// AllowBash enables the bash handler. It runs arbitrary commands as this
 	// process's user, so it stays off unless explicitly enabled.
 	AllowBash bool
@@ -79,6 +85,10 @@ type Runtime struct {
 	lastErr error
 	// streams accumulates an in-flight request keyed by stream id.
 	streams map[uint32]*stream
+	// worktrees remembers worktree_ensure results so worktree_list can report
+	// them back; the cloud polls worktree_list until the new thread's worktree
+	// shows up, and an always-empty list stalls turn startup for seconds.
+	worktrees map[string]worktreeRecord
 	// readyCh is closed when Capy acknowledges the hello.
 	readyCh   chan struct{}
 	readyOnce sync.Once
@@ -88,6 +98,11 @@ type stream struct {
 	path    string
 	headers map[string]string
 	body    []byte
+}
+
+type worktreeRecord struct {
+	root         string
+	createdJamID string
 }
 
 // frame is a decoded control frame.
@@ -121,9 +136,10 @@ func New(opts Options) *Runtime {
 		opts.Logger = log.Default()
 	}
 	return &Runtime{
-		opts:    opts,
-		streams: map[uint32]*stream{},
-		readyCh: make(chan struct{}),
+		opts:      opts,
+		streams:   map[uint32]*stream{},
+		worktrees: map[string]worktreeRecord{},
+		readyCh:   make(chan struct{}),
 	}
 }
 

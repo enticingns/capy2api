@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"capy2api/internal/netutil"
 )
 
 // This file implements Capy's email-code sign-in against Clerk's frontend API,
@@ -333,7 +335,7 @@ func (m *Manager) fapiWithToken(ctx context.Context, path, contentType string, b
 
 	client := m.client
 	if client == nil {
-		client = &http.Client{Timeout: 30 * time.Second}
+		client = &http.Client{Timeout: 30 * time.Second, Transport: netutil.NewTransport(30 * time.Second)}
 	}
 	resp, err := client.Do(req)
 	if err != nil {
