@@ -366,6 +366,46 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 	s.blockingChat(w, r, &req, model, key)
 }
 
+// ChatText runs one completion for a chat channel (Feishu, Telegram) and
+// returns the assistant text. Channels have no HTTP client of their own, so
+// this is their entry into the same pool, session and prompt pipeline the API
+// uses.
+func (s *Server) ChatText(ctx context.Context, model, sessionKey, system, user string) (string, error) {
+	if model == "" {
+		model = s.cfg.Upstream.DefaultModel
+	}
+	if d := s.cfg.Upstream.RequestTimeout.Std(); d > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, d)
+		defer cancel()
+	}
+	msgs := make([]chatMessage, 0, 2)
+	if strings.TrimSpace(system) != "" {
+		msgs = append(msgs, chatMessage{Role: "system", Content: mustJSON(system)})
+	}
+	msgs = append(msgs, chatMessage{Role: "user", Content: mustJSON(user)})
+
+	req := &chatRequest{Model: model, Messages: msgs}
+	var sb strings.Builder
+	_, err := s.runWithRotation(ctx, sessionKey, req, model, func(text string) error {
+		sb.WriteString(text)
+		return nil
+	})
+	if sb.Len() == 0 {
+		if err != nil {
+			return "", err
+		}
+		return "", errors.New("the model completed the turn without producing text")
+	}
+	return sb.String(), nil
+}
+
+// mustJSON marshals a string into a json.RawMessage.
+func mustJSON(s string) json.RawMessage {
+	b, _ := json.Marshal(s)
+	return b
+}
+
 // hasTools reports whether the request asked for tool calling.
 func hasTools(raw json.RawMessage) bool {
 	s := strings.TrimSpace(string(raw))

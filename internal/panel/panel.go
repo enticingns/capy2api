@@ -887,6 +887,25 @@ func (p *Panel) getConfig(w http.ResponseWriter, r *http.Request) {
 			"strategy":      p.d.Cfg.Pool.Strategy,
 			"max_in_flight": p.d.Cfg.Pool.MaxInFlight,
 		},
+		// Channel credentials are reported as "set" flags only: the panel is
+		// reachable over the same hostname, and a bot token is a password.
+		"channels": map[string]any{
+			"telegram": map[string]any{
+				"enabled":   p.d.Cfg.Channels.Telegram.Enabled,
+				"token_set": p.d.Cfg.Channels.Telegram.Token != "",
+				"allow":     p.d.Cfg.Channels.Telegram.Allow,
+				"model":     p.d.Cfg.Channels.Telegram.Model,
+			},
+			"feishu": map[string]any{
+				"enabled":                p.d.Cfg.Channels.Feishu.Enabled,
+				"app_id":                 p.d.Cfg.Channels.Feishu.AppID,
+				"app_secret_set":         p.d.Cfg.Channels.Feishu.AppSecret != "",
+				"verification_token_set": p.d.Cfg.Channels.Feishu.VerificationToken != "",
+				"encrypt_key_set":        p.d.Cfg.Channels.Feishu.EncryptKey != "",
+				"allow":                  p.d.Cfg.Channels.Feishu.Allow,
+				"model":                  p.d.Cfg.Channels.Feishu.Model,
+			},
+		},
 		"writable": p.d.SaveConfig != nil,
 	})
 }
@@ -898,6 +917,23 @@ type configPatch struct {
 		Hidden       *[]string `json:"hidden"`
 		AllowUnknown *bool     `json:"allow_unknown"`
 	} `json:"models"`
+	Channels *struct {
+		Telegram *struct {
+			Enabled *bool     `json:"enabled"`
+			Token   *string   `json:"token"`
+			Allow   *[]string `json:"allow"`
+			Model   *string   `json:"model"`
+		} `json:"telegram"`
+		Feishu *struct {
+			Enabled           *bool     `json:"enabled"`
+			AppID             *string   `json:"app_id"`
+			AppSecret         *string   `json:"app_secret"`
+			VerificationToken *string   `json:"verification_token"`
+			EncryptKey        *string   `json:"encrypt_key"`
+			Allow             *[]string `json:"allow"`
+			Model             *string   `json:"model"`
+		} `json:"feishu"`
+	} `json:"channels"`
 }
 
 func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
@@ -922,6 +958,47 @@ func (p *Panel) saveConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		if m.AllowUnknown != nil {
 			p.d.Cfg.Models.AllowUnknown = *m.AllowUnknown
+		}
+	}
+	if c := patch.Channels; c != nil {
+		if t := c.Telegram; t != nil {
+			tg := &p.d.Cfg.Channels.Telegram
+			if t.Enabled != nil {
+				tg.Enabled = *t.Enabled
+			}
+			if t.Token != nil {
+				tg.Token = *t.Token
+			}
+			if t.Allow != nil {
+				tg.Allow = *t.Allow
+			}
+			if t.Model != nil {
+				tg.Model = *t.Model
+			}
+		}
+		if f := c.Feishu; f != nil {
+			fs := &p.d.Cfg.Channels.Feishu
+			if f.Enabled != nil {
+				fs.Enabled = *f.Enabled
+			}
+			if f.AppID != nil {
+				fs.AppID = *f.AppID
+			}
+			if f.AppSecret != nil {
+				fs.AppSecret = *f.AppSecret
+			}
+			if f.VerificationToken != nil {
+				fs.VerificationToken = *f.VerificationToken
+			}
+			if f.EncryptKey != nil {
+				fs.EncryptKey = *f.EncryptKey
+			}
+			if f.Allow != nil {
+				fs.Allow = *f.Allow
+			}
+			if f.Model != nil {
+				fs.Model = *f.Model
+			}
 		}
 	}
 	if err := p.d.SaveConfig(p.d.Cfg); err != nil {

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"capy2api/internal/capyauth"
+	"capy2api/internal/channel"
 	"capy2api/internal/config"
 	"capy2api/internal/devicetunnel"
 	"capy2api/internal/panel"
@@ -104,6 +105,22 @@ func main() {
 	mux := http.NewServeMux()
 	srv.Routes(mux)
 	panelUI.Routes(mux)
+
+	// Chat channels: Feishu events arrive on a callback route, Telegram is a
+	// long-poll bot. Both go through the same completion path as the API.
+	channels := channel.New(cfg, func(ctx context.Context, model, sessionKey, system, user string) (string, error) {
+		return srv.ChatText(ctx, model, sessionKey, system, user)
+	})
+	channels.Start(context.Background())
+	if cfg.Channels.Feishu.Enabled {
+		mux.HandleFunc("POST /channels/feishu/event", channels.FeishuHandler)
+	}
+	if cfg.Channels.Telegram.Enabled {
+		log.Printf("channel: telegram bot enabled")
+	}
+	if cfg.Channels.Feishu.Enabled {
+		log.Printf("channel: feishu events on POST /channels/feishu/event")
+	}
 
 	httpSrv := &http.Server{
 		Addr:              cfg.Listen,

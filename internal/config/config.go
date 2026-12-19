@@ -147,6 +147,40 @@ type Config struct {
 		// up under the same name, which is also needlessly identifying.
 		RandomizeName bool `json:"randomize_name"`
 	} `json:"device_tunnel"`
+
+	// Channels connects chat platforms to the gateway, so the same models can
+	// be used from Feishu or Telegram instead of an API client.
+	Channels struct {
+		Telegram TelegramChannel `json:"telegram"`
+		Feishu   FeishuChannel   `json:"feishu"`
+	} `json:"channels"`
+}
+
+// TelegramChannel configures the Telegram bot connector.
+type TelegramChannel struct {
+	Enabled bool `json:"enabled"`
+	// Token is the bot token from @BotFather.
+	Token string `json:"token"`
+	// Allow lists permitted chat ids. Empty means anyone who can reach the bot.
+	Allow []string `json:"allow"`
+	// Model overrides the model for this channel; empty uses upstream default.
+	Model string `json:"model"`
+}
+
+// FeishuChannel configures the Feishu (Lark) event connector.
+type FeishuChannel struct {
+	Enabled   bool   `json:"enabled"`
+	AppID     string `json:"app_id"`
+	AppSecret string `json:"app_secret"`
+	// VerificationToken is checked against every event callback.
+	VerificationToken string `json:"verification_token"`
+	// EncryptKey decrypts encrypted callbacks. Optional: leave empty when the
+	// app does not enable encryption.
+	EncryptKey string `json:"encrypt_key"`
+	// Allow lists permitted chat ids. Empty means every chat the bot is in.
+	Allow []string `json:"allow"`
+	// Model overrides the model for this channel; empty uses upstream default.
+	Model string `json:"model"`
 }
 
 // Defaults returns a config populated with values confirmed against the real
