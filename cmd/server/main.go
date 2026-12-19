@@ -70,6 +70,7 @@ func main() {
 	// Hold a device tunnel per account that has one, so Capy considers those
 	// devices online and will run threads on them.
 	tunnels := devicetunnel.NewManager(cfg)
+	srv.SetTunnels(tunnels)
 	accounts, _ := st.List()
 	tunnels.Start(context.Background(), accounts)
 	defer tunnels.Stop()

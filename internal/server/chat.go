@@ -108,14 +108,27 @@ func (s *Server) directive() string {
 	return ""
 }
 
+// isServerDevice reports whether this gateway is the account's Capy device:
+// its own device tunnel is connected, so the model's tools run on this host.
+func (s *Server) isServerDevice(uid string) bool {
+	if s.tunnels == nil || uid == "" {
+		return false
+	}
+	on, _, _ := s.tunnels.Status(uid)
+	return on
+}
+
 // directiveFor picks the instruction for one request.
 //
 // The plain-text directive exists because Capy's models are agent models: left
-// alone they spend the turn on their own device tools. When the client sent
-// tools, that is exactly what we want — the model's native tool calls are
-// surfaced back as OpenAI tool_calls (see tools.go) — so the directive is
-// dropped for that request.
-func (s *Server) directiveFor(req *chatRequest) string {
+// alone they spend the turn on their own device tools. It is dropped when the
+// tools are usable — either the client sent tools (their calls are surfaced
+// back as OpenAI tool_calls) or this gateway is the device (the tools run on
+// this host and the client just wants the result).
+func (s *Server) directiveFor(req *chatRequest, uid string) string {
+	if s.isServerDevice(uid) {
+		return ""
+	}
 	if len(req.toolDefs()) > 0 {
 		return ""
 	}
@@ -429,7 +442,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				}
 			}
 		}
-		msg := latestTurn(req.Messages, s.directiveFor(req))
+		msg := latestTurn(req.Messages, s.directiveFor(req, acc.UID))
 		if overridePrompt != "" {
 			// A recovery attempt replaces the message so the model is told what
 			// went wrong with the previous turn rather than asked again.
@@ -439,7 +452,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			return err
 		}
 	} else {
-		jam, err := s.client.CreateJam(ctx, jwt, org, acc.DeviceID, transcriptFor(req.Messages, s.directiveFor(req)), model)
+		jam, err := s.client.CreateJam(ctx, jwt, org, acc.DeviceID, transcriptFor(req.Messages, s.directiveFor(req, acc.UID)), model)
 		if err != nil {
 			return err
 		}
@@ -550,7 +563,11 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 				// Surface the model's own tool calls as OpenAI tool_calls. The
 				// client asked for tools, so it gets the calls it can execute;
 				// message_user is the answer channel and is not a tool call.
-				if len(advertised) > 0 {
+				//
+				// Not when this gateway is the device: the tools already run on
+				// this host, and handing the calls to the client would execute
+				// them a second time on the wrong machine.
+				if len(advertised) > 0 && !s.isServerDevice(acc.UID) {
 					for _, b := range p.Blocks {
 						if b.Type != "tool_use" || !advertised[b.ToolName] {
 							continue

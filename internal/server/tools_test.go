@@ -20,12 +20,12 @@ func TestDirectiveForDropsPlainTextWhenToolsPresent(t *testing.T) {
 	s.cfg.Upstream.PlainTextDirective = true
 
 	withTools := &chatRequest{Tools: testTools()}
-	if got := s.directiveFor(withTools); got != "" {
+	if got := s.directiveFor(withTools, ""); got != "" {
 		t.Errorf("tool request got a directive: %q", got)
 	}
 
 	plain := &chatRequest{}
-	if got := s.directiveFor(plain); !strings.Contains(got, "Do not call tools") {
+	if got := s.directiveFor(plain, ""); !strings.Contains(got, "Do not call tools") {
 		t.Errorf("request without tools lost the plain-text guard: %q", got)
 	}
 }

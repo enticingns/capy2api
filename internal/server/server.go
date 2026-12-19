@@ -11,6 +11,7 @@ import (
 
 	"capy2api/internal/capyauth"
 	"capy2api/internal/config"
+	"capy2api/internal/devicetunnel"
 	"capy2api/internal/pool"
 	"capy2api/internal/reqlog"
 	"capy2api/internal/upstream"
@@ -36,6 +37,10 @@ type Server struct {
 
 	// reqLog collects per-request metrics. Optional: nil disables tracing.
 	reqLog *reqlog.Recorder
+
+	// tunnels is the device-tunnel manager. Optional: nil means this gateway
+	// never acts as a device.
+	tunnels *devicetunnel.Manager
 }
 
 // New builds a Server.
@@ -51,6 +56,11 @@ func New(cfg *config.Config, p *pool.Pool, auth *capyauth.Manager, client *upstr
 
 // SetRequestLog attaches the request recorder. Must be called before Routes.
 func (s *Server) SetRequestLog(r *reqlog.Recorder) { s.reqLog = r }
+
+// SetTunnels attaches the device-tunnel manager. The chat path uses it to tell
+// whether this gateway is the account's Capy device: when it is, the model's
+// tools run on this host and nothing is surfaced to the client.
+func (s *Server) SetTunnels(t *devicetunnel.Manager) { s.tunnels = t }
 
 // Routes registers handlers on mux.
 func (s *Server) Routes(mux *http.ServeMux) {
