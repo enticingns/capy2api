@@ -21,13 +21,16 @@ type chatRequest struct {
 	Model    string        `json:"model"`
 	Messages []chatMessage `json:"messages"`
 	Stream   bool          `json:"stream"`
-	// Tools is parsed only to detect that the client expects tool calls.
-	//
-	// This gateway cannot proxy them: Capy's agent runs its own tools on the
-	// device and returns prose, so an OpenAI tool_call never comes back. Their
-	// presence is worth recording because it is the usual reason a turn is slow
-	// or ends with no text at all.
+	// Tools carries the client's tool definitions. Capy's models have no
+	// native tool-call channel, so the gateway bridges them through the prompt:
+	// see tools.go for the protocol and the parser.
 	Tools json.RawMessage `json:"tools"`
+	// ToolChoice is honoured only for "none", which suppresses tool calling
+	// for the turn.
+	ToolChoice json.RawMessage `json:"tool_choice,omitempty"`
+	// toolCalls collects the model's native tool_use blocks during the turn,
+	// to be returned as OpenAI tool_calls. Not part of the JSON body.
+	toolCalls []toolCall
 	// User optionally carries a session key for stickiness. When absent the
 	// gateway falls back to a hash of the first user message so a retried
 	// conversation reuses the same thread.
@@ -37,6 +40,11 @@ type chatRequest struct {
 type chatMessage struct {
 	Role    string          `json:"role"`
 	Content json.RawMessage `json:"content"`
+	// ToolCalls is set on an assistant message that asked for tools.
+	ToolCalls json.RawMessage `json:"tool_calls,omitempty"`
+	// ToolCallID and Name are set on a "tool" message carrying a result.
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	Name       string `json:"name,omitempty"`
 }
 
 // textContent flattens an OpenAI message content (string or parts array).
@@ -100,6 +108,58 @@ func (s *Server) directive() string {
 	return ""
 }
 
+// directiveFor picks the instruction for one request.
+//
+// The plain-text directive exists because Capy's models are agent models: left
+// alone they spend the turn on their own device tools. When the client sent
+// tools, that is exactly what we want — the model's native tool calls are
+// surfaced back as OpenAI tool_calls (see tools.go) — so the directive is
+// dropped for that request.
+func (s *Server) directiveFor(req *chatRequest) string {
+	if len(req.toolDefs()) > 0 {
+		return ""
+	}
+	return s.directive()
+}
+
+// messageBody renders one message as text for the prompt.
+//
+// Tool traffic has no native channel, so it travels as prose: an assistant
+// turn that called tools becomes "Assistant: called bash({...})", and a tool
+// result becomes "Tool result (bash): ...". Without this the model would see
+// the calls vanish and the results as an unattributed blob.
+func messageBody(m chatMessage) string {
+	body := strings.TrimSpace(textContent(m.Content))
+	if calls := assistantCallsText(m.ToolCalls); calls != "" {
+		if body != "" {
+			return body + "\n" + calls
+		}
+		return calls
+	}
+	return body
+}
+
+// messageLabel is the speaker prefix used in the transcript.
+func messageLabel(m chatMessage) string {
+	switch m.Role {
+	case "system", "developer":
+		return "System: "
+	case "assistant":
+		return "Assistant: "
+	case "user":
+		return "User: "
+	case "tool":
+		if m.Name != "" {
+			return "Tool result (" + m.Name + "): "
+		}
+		return "Tool result: "
+	default:
+		// Tool results and anything unrecognised still carry information;
+		// label them rather than silently discarding the turn.
+		return m.Role + ": "
+	}
+}
+
 // systemText joins every system message, which is where an agent client puts
 // its instructions.
 //
@@ -132,35 +192,58 @@ func transcriptFor(msgs []chatMessage, directive string) string {
 		b.WriteString("\n\n")
 	}
 	for _, m := range msgs {
-		body := strings.TrimSpace(textContent(m.Content))
+		body := messageBody(m)
 		if body == "" {
 			continue
 		}
-		switch m.Role {
-		case "system", "developer":
-			b.WriteString("System: ")
-		case "assistant":
-			b.WriteString("Assistant: ")
-		case "user":
-			b.WriteString("User: ")
-		default:
-			// Tool results and anything unrecognised still carry information;
-			// label them rather than silently discarding the turn.
-			b.WriteString(m.Role + ": ")
-		}
+		b.WriteString(messageLabel(m))
 		b.WriteString(body)
 		b.WriteString("\n\n")
 	}
 	return clampPrompt(strings.TrimSpace(b.String()))
 }
 
-// latestTurn renders the system prompt plus the newest user message, for a
-// thread that already remembers the earlier turns.
+// trailingTurn renders what arrived after the last assistant message: the new
+// user message, or the tool results that came back.
+//
+// A reused Capy thread already holds the earlier turns, so only this tail is
+// sent. Tool results are the tail after a tool call, and reading only the last
+// user message would resend the original question instead.
+func trailingTurn(msgs []chatMessage) string {
+	start := 0
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role == "assistant" {
+			start = i + 1
+			break
+		}
+	}
+	tail := msgs[start:]
+	if len(tail) == 1 && tail[0].Role == "user" {
+		return strings.TrimSpace(textContent(tail[0].Content))
+	}
+	var b strings.Builder
+	for _, m := range tail {
+		body := messageBody(m)
+		if body == "" {
+			continue
+		}
+		b.WriteString(messageLabel(m))
+		b.WriteString(body)
+		b.WriteString("\n\n")
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// latestTurn renders the system prompt plus the newest turn, for a thread that
+// already remembers the earlier turns.
 //
 // Resending the full history here would duplicate context the thread already
 // has: more tokens, and a model that reads the conversation twice.
 func latestTurn(msgs []chatMessage, directive string) string {
-	last := strings.TrimSpace(lastUserText(msgs))
+	last := trailingTurn(msgs)
+	if last == "" {
+		last = strings.TrimSpace(lastUserText(msgs))
+	}
 	sys := systemText(msgs)
 	var parts []string
 	for _, p := range []string{directive, sys, last} {
@@ -234,9 +317,9 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 		tr.setHadTools(hasTools(req.Tools))
 	}
 	if hasTools(req.Tools) {
-		// Worth a line in the log: the caller is asking for something this
-		// gateway cannot return, and that explains both latency and empty turns.
-		log.Printf("chat: request carries tools; this gateway returns text only and does not proxy tool calls")
+		// The model's own tool_use blocks are surfaced back as OpenAI
+		// tool_calls; see tools.go.
+		log.Printf("chat: request carries tools; surfacing native tool_use as tool_calls")
 	}
 	if !s.modelAllowed(r.Context(), model) {
 		if tr != nil {
@@ -330,10 +413,23 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	}
 
 	var jamID string
+	// baseline holds the events that existed before this turn started. A reused
+	// thread already contains earlier turns, and the polling path reads the
+	// event list from the beginning: without this, a second turn would replay
+	// the previous answer and its tool calls.
+	var baseline map[string]bool
 	sess := s.sess.get(key)
 	if sess != nil && sess.jamID != "" && sess.uid == acc.UID {
 		jamID = sess.jamID
-		msg := latestTurn(req.Messages, s.directive())
+		baseline = map[string]bool{}
+		if evs, err := s.client.ListEvents(ctx, jwt, org, jamID, 50); err == nil {
+			for _, ev := range evs {
+				if ev.ID != "" {
+					baseline[ev.ID] = true
+				}
+			}
+		}
+		msg := latestTurn(req.Messages, s.directiveFor(req))
 		if overridePrompt != "" {
 			// A recovery attempt replaces the message so the model is told what
 			// went wrong with the previous turn rather than asked again.
@@ -343,7 +439,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 			return err
 		}
 	} else {
-		jam, err := s.client.CreateJam(ctx, jwt, org, acc.DeviceID, transcriptFor(req.Messages, s.directive()), model)
+		jam, err := s.client.CreateJam(ctx, jwt, org, acc.DeviceID, transcriptFor(req.Messages, s.directiveFor(req)), model)
 		if err != nil {
 			return err
 		}
@@ -355,7 +451,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	// it streams native SSE deltas (first byte well under a second) instead of
 	// polling every couple of seconds. Accounts without a key keep the polling
 	// path, so an un-migrated auths directory still works.
-	if acc.APIKey != "" {
+	if acc.APIKey != "" && len(req.toolDefs()) == 0 {
 		err := s.streamViaPublic(ctx, acc.APIKey, jamID, emit)
 		if err == nil {
 			log.Printf("chat: jam=%s done via public SSE", jamID)
@@ -379,6 +475,16 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 	}
 
 	seen := map[string]bool{}
+	seenCalls := map[string]bool{}
+	req.toolCalls = nil
+	// Only tools the client advertised are surfaced. Capy's agent also uses
+	// internal tools (message_user, end_turn, ...) that the client has never
+	// heard of; returning those as tool_calls makes the client fail with
+	// "unknown tool".
+	advertised := map[string]bool{}
+	for _, d := range req.toolDefs() {
+		advertised[d.Function.Name] = true
+	}
 	sawAssistant := false
 	iter := 0
 	// Track how much text this turn produced, and keep the last assistant
@@ -425,7 +531,7 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 		}
 		newCount := 0
 		for _, ev := range events {
-			if ev.ID == "" || seen[ev.ID] {
+			if ev.ID == "" || seen[ev.ID] || baseline[ev.ID] {
 				continue
 			}
 			seen[ev.ID] = true
@@ -440,6 +546,31 @@ func (s *Server) runExchange(ctx context.Context, l *pool.Lease, key string, req
 					continue
 				}
 				sawAssistant = true
+
+				// Surface the model's own tool calls as OpenAI tool_calls. The
+				// client asked for tools, so it gets the calls it can execute;
+				// message_user is the answer channel and is not a tool call.
+				if len(advertised) > 0 {
+					for _, b := range p.Blocks {
+						if b.Type != "tool_use" || !advertised[b.ToolName] {
+							continue
+						}
+						id := b.ToolCallID
+						if id == "" {
+							id = b.ID
+						}
+						if id != "" && seenCalls[id] {
+							continue
+						}
+						if id != "" {
+							seenCalls[id] = true
+						}
+						req.toolCalls = append(req.toolCalls, toolCall{
+							Name:      b.ToolName,
+							Arguments: normalizeArgs(b.Args),
+						})
+					}
+				}
 
 				if txt, ok := upstream.ExtractMessageUserText(ev.Payload); ok && txt != "" {
 					// Authoritative channel: drop any buffered prose copy.
@@ -737,6 +868,32 @@ func (s *Server) blockingChat(w http.ResponseWriter, r *http.Request, req *chatR
 		writeErr(w, http.StatusServiceUnavailable, "upstream_error", err.Error())
 		return
 	}
+	// A turn that called tools is a tool-call response, not text: the client
+	// asked for tools and executes them itself.
+	if len(req.toolCalls) > 0 {
+		log.Printf("chat: tool_calls=%d model=%q", len(req.toolCalls), model)
+		writeJSON(w, http.StatusOK, map[string]any{
+			"id":      "chatcmpl-capy-" + nowString(),
+			"object":  "chat.completion",
+			"created": time.Now().Unix(),
+			"model":   req.Model,
+			"choices": []map[string]any{{
+				"index": 0,
+				"message": map[string]any{
+					"role":       "assistant",
+					"content":    nil,
+					"tool_calls": openAIToolCalls(req.toolCalls),
+				},
+				"finish_reason": "tool_calls",
+			}},
+			"usage": map[string]any{
+				"prompt_tokens":     0,
+				"completion_tokens": 0,
+				"total_tokens":      0,
+			},
+		})
+		return
+	}
 	// A completed turn with no text is a failure, not an answer.
 	//
 	// Capy's models are agents: when a turn ends after only tool activity there
@@ -822,9 +979,18 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *chatReq
 		}},
 	})
 
+	// With tools in play the text is buffered: if the model also called tools,
+	// the response is the tool calls, not the model's own narration of what it
+	// did.
+	toolMode := len(req.toolDefs()) > 0
+	var toolBuf strings.Builder
 	emitted := 0
 	_, exErr := s.runWithRotation(r.Context(), key, req, model, func(text string) error {
 		emitted++
+		if toolMode {
+			toolBuf.WriteString(text)
+			return nil
+		}
 		t := text
 		chunk(&t, nil)
 		return nil
@@ -832,10 +998,31 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *chatReq
 	if exErr != nil {
 		log.Printf("chat stream: jam exchange failed (key=%q model=%q): %v", key, model, exErr)
 	}
+	finish := "stop"
+	produced := emitted > 0
+	if len(req.toolCalls) > 0 {
+		log.Printf("chat stream: tool_calls=%d model=%q", len(req.toolCalls), model)
+		send(map[string]any{
+			"id":      id,
+			"object":  "chat.completion.chunk",
+			"created": created,
+			"model":   req.Model,
+			"choices": []map[string]any{{
+				"index":         0,
+				"delta":         map[string]any{"tool_calls": toolCallDeltaChunks(req.toolCalls)},
+				"finish_reason": nil,
+			}},
+		})
+		finish = "tool_calls"
+		produced = true
+	} else if toolMode && toolBuf.Len() > 0 {
+		t := toolBuf.String()
+		chunk(&t, nil)
+	}
 	// Same rule as the blocking path: a turn with no text is a failure. Emit it
 	// as an error object inside the stream so the client sees the reason instead
 	// of a well-formed answer that happens to be empty.
-	if emitted == 0 {
+	if !produced {
 		code := "upstream_empty"
 		msg := "the model completed the turn without producing text"
 		if exErr != nil {
@@ -849,8 +1036,7 @@ func (s *Server) streamChat(w http.ResponseWriter, r *http.Request, req *chatReq
 			"error": map[string]string{"code": code, "message": msg},
 		})
 	}
-	stop := "stop"
-	chunk(nil, &stop)
+	chunk(nil, &finish)
 	_, _ = w.Write([]byte("data: [DONE]\n\n"))
 	if canFlush {
 		flusher.Flush()
