@@ -30,6 +30,21 @@ OpenAI 客户端 ──► capy2api ──► api.capy.ai ──► Capy agent�
 
 ## 快速开始
 
+### 0. 一键安装（推荐，Debian / Ubuntu）
+
+```bash
+# 服务器上，root
+bash scripts/install.sh                 # 用 dist/capy2api-linux-amd64（没有就用 go 构建）
+bash scripts/install.sh --allow-bash    # 允许远端 agent 在这台机器上执行命令
+bash scripts/install.sh --bin ./capy2api --port 8791 --dir /opt/capy2api
+```
+
+脚本做四件事：建 `capy2api` 用户和目录、装二进制、写**推荐配置**的 `config.json`
+（含随机 `api_key`，已存在则不覆盖）、装 systemd 单元并启动。跑完会打印 `api_key`
+和后续步骤。推荐配置逐项见[推荐配置](#推荐配置)。
+
+下面的 1–4 步是手动流程，等价于脚本做的事。
+
 ### 1. 加账号
 
 三种方式，按方便程度排：
@@ -110,6 +125,53 @@ curl http://127.0.0.1:8791/v1/chat/completions \
 
 细节见 [`docs/PROTOCOL.md`](docs/PROTOCOL.md) 第 4 节。
 
+## 推荐配置
+
+`scripts/install.sh` 会写好这份配置；手动部署就照着改 `config.json`。
+
+| 配置项 | 推荐值 | 为什么 |
+|---|---|---|
+| `models.ads_only` | `true` | 只反代 Capy 的免费模型，付费模型一律 403 |
+| `models.allow_unknown` | `false` | 同上 |
+| `upstream.request_timeout` | `"180s"` | 比上游 10 分钟预算短；卡住时调用方收到 408 和原因 |
+| `upstream.poll_interval` | `"1200ms"` | 与桌面端一致 |
+| `upstream.plain_text_directive` | `true` | 模型是 agent，不拦会花 40–60s 在工具上空转；**网关自己当设备时自动失效** |
+| `device_tunnel.enabled` | `true` | 服务器自己当 Capy 设备，不需要 150–200MB 的桌面端 |
+| `device_tunnel.allow_bash` | 按需，默认 `false` | 打开后远端 agent 能以服务用户身份执行命令 |
+| `device_tunnel.worktree_base` | `"<data_dir>/worktrees"` | 文件类 handler 只能碰这个目录 |
+| `device_tunnel.randomize_name` | `true` | 设备名随机，不用真实主机名 |
+| `log.archive` | `true` | 请求归档（只写元数据，不写提示词） |
+| `pool.max_in_flight` | `2` | 每账号并发上限 |
+| `pool.session_sticky` | `true` | 同一对话复用同一个 Capy thread |
+| `channels.*` | 默认关闭 | 填好凭据再 `enabled: true`（见下） |
+
+### 渠道配置（飞书 / Telegram）
+
+```jsonc
+"channels": {
+  "telegram": {
+    "enabled": true,
+    "token": "<@BotFather 给的 bot token>",
+    "allow": ["123456789"],   // 允许的 chat id，空 = 不限制
+    "model": ""               // 空 = upstream.default_model
+  },
+  "feishu": {
+    "enabled": true,
+    "app_id": "cli_xxx",
+    "app_secret": "xxx",
+    "verification_token": "xxx",
+    "encrypt_key": "",        // 开启加密回调才需要
+    "allow": ["oc_xxx"],
+    "model": ""
+  }
+}
+```
+
+- **Telegram** 走长轮询（`getUpdates`），不需要公网入口
+- **飞书** 走事件回调：`https://<你的域名>/channels/feishu/event`，订阅 `im.message.receive_v1`
+- 面板也能改：`GET/POST /panel/api/config` 的 `channels` 段（凭据只回报 `*_set` 标记）
+- **改完要 `systemctl restart capy2api`**：渠道管理器在启动时创建
+
 ## 日志
 
 面板里有三块：
@@ -172,7 +234,10 @@ docs/          协议与部署文档
 
 - **不是 token 级流式**：Capy 的免费模型整段回报答案（实测三个模型都只发一个
   `assistant` 帧），换传输也解决不了。
-- **工具调用未透传**：客户端传的 `tools` 会被忽略；Capy 的 agent 工具体系与之不同。
+- **工具调用是“转译”不是原生**：Capy 模型不返回 OpenAI 的 `tool_calls`（那是云端
+  agent 的行为）。网关把模型自己的 `tool_use` 块转成 `tool_calls` 返回给客户端；
+  网关自己当设备（`device_tunnel` 在线）时则在服务器上直接执行、返回最终文本，
+  不再透传。
 - **多模态未验证**：`/api/v1/files` 的 presign 上传流程已知（文档清楚），但没实测。
 - **run 在你自己机器上执行**：thread 绑定 `deviceId`，agent 会在该设备上跑。
   登录方式添加的账号会从组织的设备列表里挑一台，所以那个组织下必须已经有设备。

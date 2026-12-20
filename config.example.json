@@ -61,5 +61,23 @@
     "allow_bash": false,
     "worktree_base": "",
     "randomize_name": true
+  },
+
+  "channels": {
+    "telegram": {
+      "enabled": false,
+      "token": "",
+      "allow": [],
+      "model": ""
+    },
+    "feishu": {
+      "enabled": false,
+      "app_id": "",
+      "app_secret": "",
+      "verification_token": "",
+      "encrypt_key": "",
+      "allow": [],
+      "model": ""
+    }
   }
 }

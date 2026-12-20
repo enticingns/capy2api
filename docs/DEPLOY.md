@@ -3,6 +3,23 @@
 目标机：一台 Debian 13（trixie）x86_64 小机器，2 核 / 1GB 内存即可
 （实测 962MB 内存下稳定运行，常驻约 20MB）。
 
+## 一键安装
+
+```bash
+# 服务器上，root
+bash scripts/install.sh                    # 用 dist/capy2api-linux-amd64
+bash scripts/install.sh --allow-bash       # 允许远端 agent 在这台机器上执行命令
+bash scripts/install.sh --bin ./capy2api --port 8791 --dir /opt/capy2api
+```
+
+脚本做四件事：建 `capy2api` 系统用户和目录 → 装二进制 → 写**推荐配置**的
+`config.json`（随机 `api_key`；已存在则不覆盖）→ 装 systemd 单元并启动，
+最后打印 `api_key` 和后续步骤。
+
+推荐配置逐项见 [`../README.md` 的「推荐配置」](../README.md#推荐配置)。
+
+下面的章节是脚本做的事和手工步骤，两者等价。
+
 ## 目录布局
 
 ```
